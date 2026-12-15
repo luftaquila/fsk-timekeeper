@@ -1166,6 +1166,43 @@ static void hfxo_tx(void)
     printf("PASS hfxo_tx\n");
 }
 
+static uint64_t rx_restart_us;
+static void hfxo_rx_hook(uint64_t us)
+{
+    node_t *n = &nodes[1];
+    if (us == rx_restart_us + STEP_US) {
+        assert(!n->s.sync.have_prev && !n->s.hint_rx && !n->s.tx_slots);
+    }
+    if (rx_restart_us || n->s.tx_busy || n->now_us > us) { return; }
+    n->now_us = us;
+    deliver(n);
+    if (!n->have_pkt || SEC_VT_TYPE(n->pkt[0]) != PKT_TYPE_BEACON) { return; }
+    assert(n->dio1 && n->s.timing_ready);
+    /* RxDone was latched before the restart, but the MAC reads it afterwards. */
+    if (n->xtal) { n->hfxo_stops++; }
+    n->xtal = 1;
+    n->tick_base += 1600u;
+    rx_restart_us = us;
+    for (unsigned i = 4; i <= 10; i++) { edge_at(1, us + i * 1000000u + 40000u); }
+}
+
+static void hfxo_rx(int prolonged)
+{
+    add_node(1, 0, 0, 0);
+    add_node(0, 0x0D2243B0u, 0, 0);
+    run(30000000u, NULL);
+    if (prolonged) { nodes[1].hfxo_stops++; nodes[1].xtal = 0; }
+    run(50000000u, hfxo_rx_hook);
+    assert(rx_restart_us && nodes[1].s.sync.skew_valid);
+    unsigned interp, lost;
+    check_records(1, rx_restart_us, 0, &interp, &lost);
+    assert(lost == 1);
+    for (unsigned j = 0; j < n_recs; j++) {
+        if (recs[j].kind == 'L') { assert(recs[j].seq == 1 && (recs[j].flags & EVENT_TIME_UNKNOWN)); }
+    }
+    printf("PASS hfxo_rx%s\n", prolonged ? "_long" : "");
+}
+
 static void xtal_lost_hook(uint64_t us)
 {
     if (us == 30000000u) { nodes[1].xtal = 0; } /* the crystal stays down */
@@ -1867,6 +1904,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "ev_wrap")) { ev_wrap(); }
     else if (!strcmp(argv[1], "hfxo_stop")) { hfxo_stop(); }
     else if (!strcmp(argv[1], "hfxo_tx")) { hfxo_tx(); }
+    else if (!strcmp(argv[1], "hfxo_rx")) { hfxo_rx(0); }
+    else if (!strcmp(argv[1], "hfxo_rx_long")) { hfxo_rx(1); }
     else if (!strcmp(argv[1], "xtal_lost")) { xtal_lost(); }
     else if (!strcmp(argv[1], "faults")) { faults(); }
     else if (!strcmp(argv[1], "session_replay")) { session_replay(); }

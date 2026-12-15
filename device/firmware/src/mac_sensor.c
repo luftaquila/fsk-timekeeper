@@ -423,23 +423,26 @@ static void radio_recovery(mac_sensor_t *s)
     retry_later(&s->retry, board_millis(), RADIO_RESET_BACKOFF_MAX_MS);
 }
 
+static void invalidate_timing(mac_sensor_t *s, int recovered)
+{
+    sync_clock_lost(&s->sync);
+    sync_clock_lost(&s->join.sync);
+    memset(&s->roundtrip, 0, sizeof(s->roundtrip));
+    s->hint_rx = 0;
+    s->sync_refresh_rx = 0;
+    s->sync_report_pending = 0;
+    if (recovered) { s->tx_slots = 0; }
+}
+
 void mac_sensor_step(mac_sensor_t *s)
 {
     (void)capture_now64(); /* at least once per TIMER1 wrap, beacons or not (capture.h) */
     uint32_t stops = board_hfxo_stops();
     int xtal = board_hfclk_xtal();
-    if (!xtal || stops != s->hfxo_stops) {
-        sync_clock_lost(&s->sync);
-        sync_clock_lost(&s->join.sync);
-        memset(&s->roundtrip, 0, sizeof(s->roundtrip));
-        s->hint_rx = 0;
-        s->sync_refresh_rx = 0;
-        s->sync_report_pending = 0;
-        if (xtal) {
-            /* Discard the beacon cycle spanning the clock switch. */
-            s->hfxo_stops = stops;
-            s->tx_slots = 0;
-        }
+    int clock_lost = !xtal || stops != s->hfxo_stops;
+    if (clock_lost) {
+        invalidate_timing(s, xtal);
+        if (xtal) { s->hfxo_stops = stops; }
     }
     /* Retire join backoff without a beacon: half a millis period later it would look future. */
     if (s->join_retry_pending && (int32_t)(board_millis() - s->retry_join_ms) >= 0) {
@@ -463,8 +466,11 @@ void mac_sensor_step(mac_sensor_t *s)
     radio_limit(board_micros() + 7000u);
     int n = radio_needs_reset() ? 0 : radio_receive(buf, sizeof(buf), NULL, NULL);
     radio_unlimit();
-    if (n >= WIRE_BEACON && SEC_VT_TYPE(buf[0]) == PKT_TYPE_BEACON) { on_beacon(s, buf, n); }
-    else if (n == WIRE_OFFER && SEC_VT_TYPE(buf[0]) == PKT_TYPE_OFFER) { on_offer(s, buf, n); }
+    if (n >= WIRE_BEACON && SEC_VT_TYPE(buf[0]) == PKT_TYPE_BEACON) {
+        on_beacon(s, buf, n);
+        /* RxDone may predate the clock switch. Keep the ACK but discard the timing. */
+        if (clock_lost) { invalidate_timing(s, xtal); }
+    } else if (n == WIRE_OFFER && SEC_VT_TYPE(buf[0]) == PKT_TYPE_OFFER) { on_offer(s, buf, n); }
 
     if (s->have_session && !s->timing_ready) {
         uint64_t now = capture_now64();
