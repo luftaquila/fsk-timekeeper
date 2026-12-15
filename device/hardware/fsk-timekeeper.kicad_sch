@@ -3574,7 +3574,7 @@
 		(uuid "104fe70e-ef5f-4e02-bbed-d40a4a405771")
 	)
 	(no_connect
-		(at 86.36 88.9)
+		(at 86.36 93.98)
 		(uuid "1ea2b8fb-d657-4a6f-9d9f-f0e55d8d6e89")
 	)
 	(no_connect
@@ -3998,7 +3998,7 @@
 		(uuid "196d5125-8749-47f9-b789-ba9bf2da79d4")
 	)
 	(label "SENSOR"
-		(at 86.36 93.98 0)
+		(at 86.36 88.9 0)
 		(effects
 			(font
 				(size 1.27 1.27)
