@@ -49,6 +49,10 @@ export function sensorStream(run, node, rows, { sessionEnd = null } = {}) {
         distance(a.capture_seq, src.seq) - distance(b.capture_seq, src.seq) || KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.seq - b.seq,
     );
   const delivered = new Set(current.filter((row) => row.kind === "capture" && healthy(row)).map((row) => distance(row.capture_seq, src.seq)));
+  const rebooted = mine.some(
+    (row) => row.sensor_boot_id !== src.boot && KIND_ORDER[row.kind] != null && !(row.flags & FLAG_TIME_UNKNOWN) && tickOf(row) >= boundary,
+  );
+  const ended = run.closed || sessionEnd != null || rebooted;
 
   let next = 1;
   let known = boundary - 1n;
@@ -72,9 +76,9 @@ export function sensorStream(run, node, rows, { sessionEnd = null } = {}) {
     const d = distance(row.capture_seq, src.seq);
     const isCheckpoint = row.kind === "checkpoint";
     if (isCheckpoint ? d > next - 1 : d > next) {
-      // Missing records: only a quarantined event in between can explain them.
-      if (!markers.some((seq) => seq > lastSeq && seq < row.seq)) break;
-      openPend(HOLE_REASON.quarantine);
+      const quarantined = markers.some((seq) => seq > lastSeq && seq < row.seq);
+      openPend(quarantined ? HOLE_REASON.quarantine : HOLE_REASON.loss);
+      if (!quarantined && !ended) break;
       next = isCheckpoint ? d + 1 : d;
     }
     if (row.kind === "capture") {
@@ -125,11 +129,8 @@ export function sensorStream(run, node, rows, { sessionEnd = null } = {}) {
       lastSeq = row.seq;
     }
   }
-  if (pend) holes.push({ lo: pend.lo, hi: null, reason: pend.reason });
+  closePend(ended ? Infinity : null);
 
-  const rebooted = mine.some(
-    (row) => row.sensor_boot_id !== src.boot && KIND_ORDER[row.kind] != null && !(row.flags & FLAG_TIME_UNKNOWN) && tickOf(row) >= boundary,
-  );
   if (rebooted) holes.push({ lo: known, hi: Infinity, reason: HOLE_REASON.reboot });
   if (sessionEnd) holes.push({ lo: known, hi: Infinity, reason: sessionEnd, master: true });
   return { node_id: node, role: src.role, known, edges, holes };

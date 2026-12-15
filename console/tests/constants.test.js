@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import * as protocol from "../src/lib/protocol.js";
 import { MASTER_TICKS_PER_MS } from "../src/lib/event-timing.js";
+import { PPS_MIN_SPAN_S } from "../src/lib/calibration.js";
 import { WIRELESS_STATUS_MAX_AGE_MS, WIRELESS_SYNC_TTL_MS } from "../src/lib/constants.js";
 
 const FW = resolve(__dirname, "../../device/firmware/src");
@@ -41,6 +42,7 @@ describe("firmware <-> console constants", () => {
   });
 
   it("config.h", () => {
+    assert.equal(c.PPS_MIN_SPAN_S, Number(PPS_MIN_SPAN_S));
     assert.equal(c.TICKS_PER_MS, Number(MASTER_TICKS_PER_MS));
     assert.equal(c.MASTER_EVENT_QUEUE_LEN, protocol.MASTER_QUEUE_CAPACITY);
     assert.equal(c.LINK_OK_MS, WIRELESS_STATUS_MAX_AGE_MS);

@@ -94,7 +94,7 @@ describe("durable run recovery", () => {
     let { device, settings, timing, history } = await boot();
     const { fake, a, b } = await mapSprint(device, settings);
     fake.setGps({ ppb: 100000 });
-    await waitFor(() => device.ppsEdges.length >= 3, 5000);
+    await waitFor(() => device.ppsEdges.length >= 9, 11000);
     fake.setGps({ valid: false, fix: 0 });
     await timing.start("sprint", "stable");
     const t = BigInt(fake.crossing(a)); fake.crossing(b, { at: t + 1600000000n });
@@ -208,10 +208,10 @@ it("exports all records and imports atomically with exact values, deduplication 
   assert.deepEqual(roundtrip.runs.map(r=>r.classification).sort(), ["DNF","DNS"]);
 });
 
-it("round-trips frozen GPS ticks, evidence and unfinished snapshots into a populated database", async () => {
+it("round-trips frozen GPS ticks, evidence and unfinished snapshots into a populated database", { timeout: 15000 }, async () => {
   let { device, settings, timing, history } = await boot();
   const { fake, a, b } = await mapSprint(device, settings);
-  await waitFor(() => device.ppsEdges.length >= 2, 4000); // S1 inside PPS coverage
+  await waitFor(() => device.ppsEdges.length >= 9, 11000);
   await timing.start("sprint", "exact");
   const tick = BigInt(fake.crossing(a)); fake.crossing(b, { at: tick + 16008000n });
   await waitFor(() => timing.run.verification === "verified");

@@ -437,6 +437,43 @@ describe("dependency intervals and holes", () => {
     assert.match(r.run.fault.reasons[0].reason, /Quarantined/);
   });
 
+  it("withdraws a lap total until a skipped capture arrives or the run ends", () => {
+    const log = lapsLog();
+    const run = start(log, "laps", LAPS);
+    log.capture("A", 1000);
+    log.capture("A", 11000);
+    const first = ev(run, log).run;
+    log.skip("A");
+    log.capture("A", 31000);
+    log.checkpoint("A", 32000);
+    const pending = ev(first, log).run;
+    assert.equal(pending.verification, "pending");
+    assert.equal(resultNs(pending), null);
+    assert.equal(pending.recordedAt, first.recordedAt);
+    for (const ended of [stopRun(pending), endMasterSession(pending)]) {
+      const closed = ev(ended, log).run;
+      assert.equal(closed.verification, "invalid");
+      assert.deepEqual(closed.crossingTicks, [tick(1000), tick(11000)]);
+      assert.equal(resultNs(closed), null);
+      assert.match(closed.fault.reasons[0].reason, /Capture Loss/);
+    }
+    log.capture("A", 21000, { capture_seq: 3, end_seq: 3 });
+    const recovered = ev(pending, log).run;
+    assert.equal(recovered.verification, "verified");
+    assert.equal(resultNs(recovered), 30_000_000_000n);
+  });
+
+  it("a checkpoint alone can reveal a missing capture, including at sequence wrap", () => {
+    const log = lapsLog();
+    log.rows[0].capture_seq = 0xfffffffd;
+    const run = start(log, "laps", LAPS);
+    log.capture("A", 1000, { capture_seq: 0xfffffffe });
+    log.capture("A", 3000, { capture_seq: 0xffffffff });
+    log.checkpoint("A", 5000, { capture_seq: 0 });
+    assert.equal(ev(run, log).run.verification, "pending");
+    assert.equal(ev(stopRun(run), log).run.verification, "invalid");
+  });
+
   it("rows from another master session are ignored", () => {
     const log = sprintLog();
     const run = start(log, "sprint", SPRINT);

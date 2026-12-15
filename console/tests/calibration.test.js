@@ -164,6 +164,31 @@ describe("PPS timeline", () => {
     assert.equal(right.how, "extrap");
   });
 
+  it("requires eight seconds for extrapolation in either direction, including across a segment change", () => {
+    const osc = oscillator({ a: 100e-6, b: 0 });
+    for (const span of [0, 1, 7, 8]) {
+      const edges = edgesOf(osc, range(0, span));
+      for (const [a, b] of [[osc(-60), osc(0)], [osc(span), osc(span + 60)]]) {
+        const c = freezeCalibration(edges, [a, b]);
+        assert.equal(c.method, span < 8 ? "nominal" : "gps-extrapolated");
+        assert.equal(durationNs(c.points, a, b), span < 8 ? 60_006_000_000n : 60_000_000_000n);
+      }
+    }
+    const edges = [...edgesOf(osc, [0, 1]), ...edgesOf(osc, [8000], { seg: 2, utc0: null })];
+    assert.equal(freezeCalibration(edges, [osc(0), osc(8000)]).method, "nominal");
+  });
+
+  it("interpolates short PPS spans but never extends a single late pulse across the run", () => {
+    const edges = [{ tick: "32000000", seg: 1, n: 0 }, { tick: "48001600", seg: 1, n: 1 }];
+    const [a, b] = ["48000000", "1008000000"];
+    const inside = freezeCalibration(edges, ["32000000", "40000800"]);
+    assert.equal(inside.method, "gps");
+    assert.equal(durationNs(inside.points, "32000000", "40000800"), 500_000_000n);
+    const c = freezeCalibration(edges, [a, b]);
+    assert.equal(c.method, "nominal");
+    assert.equal(durationNs(c.points, a, b), 60_000_000_000n);
+  });
+
   it("no qualified edge: nominal 16 MHz", () => {
     const points = calibrationPoints([], ["16000000", "48000001"]);
     assert.equal(points["16000000"].how, "nominal");

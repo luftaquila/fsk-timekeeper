@@ -52,8 +52,7 @@ export const useTimingStore = defineStore("timing", () => {
   const lapRows = computed(() => {
     const r = run.value;
     if (!r) return [];
-    if (r.closed) return lapsNsOf(r, timeline.value).map((ns) => ({ ns }));
-    return live.laps.map((lap) => ({ ns: spanNs(r, lap.startTick, lap.endTick, timeline.value) }));
+    return lapsNsOf(r, timeline.value).map((ns) => ({ ns }));
   });
 
   // Crossing list of a role with the time since the first start crossing.
@@ -186,13 +185,24 @@ export const useTimingStore = defineStore("timing", () => {
     }
   }
 
-  // Like the FSK service, Stop closes the current snapshot without assigning DNS/DNF.
+  function closeSelected(current, changes) {
+    const closed = { ...stopRun(current), ...changes };
+    const result = current.armed && current.verification === "pending"
+      ? evaluateSnapshot(closed)
+      : { run: closed, crossings: live.crossings, laps: live.laps };
+    return applyEvaluation(result);
+  }
+
   async function stop() {
-    const current = run.value;
-    if (!current?.armed) return false;
+    if (!run.value?.armed) return false;
+    const { runId } = run.value;
     updateClock();
-    await applyEvaluation({ run: { ...stopRun(current), stoppedClockDisplay: live.clockDisplay }, crossings: live.crossings, laps: live.laps });
-    return true;
+    const stoppedClockDisplay = live.clockDisplay;
+    return useDeviceStore().inEventOrder(async () => {
+      if (!run.value?.armed || run.value.runId !== runId) return false;
+      await closeSelected(run.value, { stoppedClockDisplay });
+      return true;
+    });
   }
 
   // DNS/DNF/DSQ (null clears) on the selected run, on another run by runId, or without any run on a
@@ -208,10 +218,17 @@ export const useTimingStore = defineStore("timing", () => {
     if (classification === null && !current?.classification) return true;
     classifying.value = true;
     try {
-      const next = { ...(current || createClassifiedRun({ mode: mode ?? useSettingsStore().state.mode, note, classification,
-        cursor: eventLog.getLastSeq(), durable: useDeviceStore().durable })), classification, armed: false, closed: true };
-      if (selected) await applyEvaluation({ run: next, crossings: live.crossings, laps: live.laps });
-      else await runLog.save(next);
+      if (selected) {
+        const device = useDeviceStore();
+        return await device.inEventOrder(async () => {
+          if (runId !== (run.value?.runId ?? null)) return false;
+          const target = run.value || createClassifiedRun({ mode: mode ?? useSettingsStore().state.mode, note, classification,
+            cursor: eventLog.getLastSeq(), durable: device.durable });
+          await closeSelected(target, { classification });
+          return true;
+        });
+      }
+      await runLog.save({ ...current, classification, armed: false, closed: true });
       return true;
     } catch (error) {
       notyf.error(error.message || "Could not save classification");
@@ -248,7 +265,7 @@ export const useTimingStore = defineStore("timing", () => {
   }
 
   function applyEvaluation(result) {
-    const next = withCalibration({ ...result.run, throughSeq: eventLog.getLastSeq() });
+    const next = withCalibration(result.run);
     live.crossings = result.crossings;
     live.laps = result.laps;
     const firstStart = result.crossings.find((c) => c.role === "start");
@@ -266,7 +283,11 @@ export const useTimingStore = defineStore("timing", () => {
 
   function evaluateOpen(current = run.value) {
     if (!current || current.closed) return;
-    applyEvaluation(evaluateRun(current, eventLog.since(current.cursor)));
+    applyEvaluation(evaluateSnapshot(current));
+  }
+
+  function evaluateSnapshot(current) {
+    return evaluateRun({ ...current, throughSeq: eventLog.getLastSeq() }, eventLog.since(current.cursor));
   }
 
   // New rows arrived (or the run was just opened): re-evaluate if they touch the open run.
