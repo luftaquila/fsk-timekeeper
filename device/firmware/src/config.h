@@ -16,8 +16,11 @@
 #define PIN_LORA_DIO1  PIN(1, 6)  /* GPIOTE capture (Tx/RxDone) — port 1 */
 #define PIN_LORA_NRST  PIN(0, 11) /* radio reset (NOT the board RST pin) */
 
-/* Sensor input (BA2M NPN open-collector, falling edge) — sensor role */
-#define PIN_SENSOR_IN  PIN(1, 13) /* GPIOTE capture (falling) — port 1 */
+/* Sensor (AIN0, R4 pull-up) */
+#define PIN_SENSOR_IN  PIN(0, 2)
+#define SENSOR_AIN     COMP_PSEL_PSEL_AnalogInput0
+#define SENSOR_THDOWN  35u  /* 36/64 VDD */
+#define SENSOR_THUP    41u  /* 42/64 VDD */
 
 /* GPS (ATGM336H, master only); P0.09/P0.10 are NFC pins until board_init() clears UICR.NFCPINS. */
 #define PIN_GPS_PPS    PIN(0, 9)  /* 1PPS in — GPIOTE capture (rising) */

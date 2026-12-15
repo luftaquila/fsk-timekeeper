@@ -29,7 +29,7 @@
   - 센서: 캡처 유효성(`HEALTH_*` 비트)
   - 마스터: 전송 무결성(인증, 세션, 재전송, 순서, 큐)
   - 콘솔: 센서→start/finish 매핑, 런 제어, 판정, 보관
-- 센서 입력·라디오 DIO1·PPS는 GPIOTE→PPI→TIMER1 하드웨어 캡처
+- 센서(COMP)·라디오 DIO1(GPIOTE)·PPS(GPIOTE) → PPI → TIMER1 하드웨어 캡처
 - 공통 타임베이스는 마스터 TIMER1 하나
 
 ## 설계 원칙

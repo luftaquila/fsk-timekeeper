@@ -20,6 +20,14 @@ static inline void gpio_cfg_output(uint32_t pin)
     gpio_port(pin)->DIRSET = gpio_bit(pin);
 }
 
+static inline void gpio_cfg_disconnect(uint32_t pin)
+{
+    gpio_port(pin)->PIN_CNF[pin & 31u] =
+        ((uint32_t)GPIO_PIN_CNF_DIR_Input        << GPIO_PIN_CNF_DIR_Pos)   |
+        ((uint32_t)GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos) |
+        ((uint32_t)GPIO_PIN_CNF_PULL_Disabled    << GPIO_PIN_CNF_PULL_Pos);
+}
+
 static inline void gpio_cfg_input_pullup(uint32_t pin)
 {
     gpio_port(pin)->PIN_CNF[pin & 31u] =

@@ -93,6 +93,7 @@ static int bring_up(int master)
     if (st != 0) { return st; }
     st = radio_start_rx();
     if (st != 0) { return st; }
+    if (!master && !capture_sensor_prepare()) { return -1; }
     /* Start captures only after the last fallible step, so a retry cannot reset live counters. */
     capture_init();
     if (master) {
@@ -154,7 +155,7 @@ static void run_sensor(int st)
             default: break;
             }
         }
-        if (st != 0) { /* no radio / no crystal: provisioning plus periodic retry */
+        if (st != 0) {
             if (retry_bring_up(&retry, 0, now)) {
                 st = 0;
                 mac_sensor_init(&g_sensor, node_sender_id(), fault_reset_reason());
