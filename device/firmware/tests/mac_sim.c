@@ -212,7 +212,7 @@ int capture_sensor_get(uint64_t *tick, uint32_t *seq, int *clock_xtal)
 
 int capture_sensor_loss(uint64_t *first_tick, uint64_t *last_tick, uint32_t *first_seq, uint32_t *last_seq)
 {
-    if (!cur->loss_pending) { return 0; }
+    if (!cur->loss_pending || cur->rt != cur->rh) { return 0; }
     *first_tick = cur->loss_first_tick; *last_tick = cur->loss_last_tick;
     *first_seq = cur->loss_first; *last_seq = cur->loss_last;
     cur->loss_pending = 0;

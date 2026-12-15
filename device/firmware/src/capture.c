@@ -213,7 +213,7 @@ int capture_sensor_get(uint64_t *tick, uint32_t *seq, int *clock_xtal)
 int capture_sensor_loss(uint64_t *first_tick, uint64_t *last_tick, uint32_t *first_seq, uint32_t *last_seq)
 {
     NVIC_DisableIRQ(COMP_LPCOMP_IRQn);
-    if (!s_loss_pending) { NVIC_EnableIRQ(COMP_LPCOMP_IRQn); return 0; }
+    if (!s_loss_pending || s_head != s_tail) { NVIC_EnableIRQ(COMP_LPCOMP_IRQn); return 0; }
     *first_tick = widen(s_loss_first_tick); *last_tick = widen(s_loss_last_tick);
     *first_seq = s_loss_first_seq; *last_seq = s_loss_last_seq;
     int result = s_loss_unknown ? CAPTURE_LOSS_UNKNOWN : CAPTURE_LOSS_KNOWN;
