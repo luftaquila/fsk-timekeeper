@@ -21,6 +21,7 @@ extern NRF_UARTE_Type test_uart;
 #define GPIO_PIN_CNF_DIR_Input 0u
 #define GPIO_PIN_CNF_DIR_Pos 0u
 #define GPIO_PIN_CNF_INPUT_Connect 0u
+#define GPIO_PIN_CNF_INPUT_Disconnect 1u
 #define GPIO_PIN_CNF_INPUT_Pos 1u
 #define GPIO_PIN_CNF_PULL_Pullup 3u
 #define GPIO_PIN_CNF_PULL_Pulldown 1u
@@ -42,6 +43,24 @@ typedef struct {
 } NRF_TIMER_Type;
 typedef struct { uint32_t CONFIG[8], EVENTS_IN[8], INTENSET; } NRF_GPIOTE_Type;
 typedef struct {
+    uint32_t PSEL, REFSEL, MODE, TH, ENABLE, TASKS_START, TASKS_STOP;
+    uint32_t EVENTS_READY, EVENTS_DOWN, INTENSET;
+} NRF_COMP_Type;
+extern NRF_COMP_Type test_comp;
+#define NRF_COMP (&test_comp)
+#define COMP_PSEL_PSEL_AnalogInput0 0u
+#define COMP_REFSEL_REFSEL_VDD 4u
+#define COMP_MODE_MAIN_SE 0u
+#define COMP_MODE_MAIN_Pos 8u
+#define COMP_MODE_SP_High 2u
+#define COMP_MODE_SP_Pos 0u
+#define COMP_TH_THDOWN_Pos 0u
+#define COMP_TH_THUP_Pos 8u
+#define COMP_ENABLE_ENABLE_Enabled 2u
+#define COMP_ENABLE_ENABLE_Disabled 0u
+#define COMP_INTENSET_DOWN_Msk (1u << 1)
+#define COMP_LPCOMP_IRQn 19u
+typedef struct {
     struct { uint32_t EEP, TEP; } CH[32];
     struct { uint32_t TEP; } FORK[32];
     uint32_t CHENSET;
@@ -62,9 +81,6 @@ extern NRF_PPI_Type test_ppi;
 #define GPIOTE_CONFIG_PORT_Pos 13u
 #define GPIOTE_CONFIG_POLARITY_Pos 16u
 #define GPIOTE_CONFIG_POLARITY_LoToHi 1u
-#define GPIOTE_CONFIG_POLARITY_HiToLo 2u
-#define GPIOTE_INTENSET_IN0_Pos 0u
-#define GPIOTE_IRQn 6u
 typedef struct {
     uint32_t ENABLE, FREQUENCY, CONFIG, EVENTS_END, TASKS_START, TASKS_STOP;
     struct { uint32_t SCK, MISO, MOSI; } PSEL;

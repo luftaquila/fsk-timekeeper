@@ -373,7 +373,7 @@ int radio_lbt_listen(void)
         return RADIO_LBT_LOUD;
     }
     cur->now_us = t0 + LBT_LISTEN_MS * 1000u;
-    isr_catch_up(cur); /* the GPIOTE ISR keeps capturing while the main loop listens */
+    isr_catch_up(cur);
     if (cur->jam_from_us < cur->now_us && cur->jam_to_us > t0) { return RADIO_LBT_LOUD; }
     unsigned from = air_n > 64u ? air_n - 64u : 0u;
     for (unsigned i = from; i < air_n; i++) {

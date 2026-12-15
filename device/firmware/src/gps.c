@@ -356,7 +356,7 @@ void gps_init(void)
     NRF_UARTE0->SHORTS = UARTE_SHORTS_ENDRX_STARTRX_Msk;
     NRF_UARTE0->INTENSET = UARTE_INTENSET_ENDRX_Msk;
     NVIC_ClearPendingIRQ(UART0_UARTE0_IRQn);
-    NVIC_SetPriority(UART0_UARTE0_IRQn, 5); /* GPIOTE capture is 3, nrfx_power 7 */
+    NVIC_SetPriority(UART0_UARTE0_IRQn, 5);
     NVIC_EnableIRQ(UART0_UARTE0_IRQn);
     NRF_UARTE0->TASKS_STARTRX = 1;
 

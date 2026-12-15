@@ -1,6 +1,5 @@
-/* TIMER1 hardware timestamps: 16 MHz (62.5 ns), extended to 64 bits in software. GPIOTE->PPI
- * latches DIO1 (Tx/RxDone), SENSOR and GPS PPS into CC with no CPU latency; captures widen against
- * now. capture_now64() must run at least once per ~268 s wrap. Main loop except where noted. */
+/* TIMER1 at 16 MHz. Call capture_now64() at least once per ~268 s wrap.
+ * Main loop except where noted. */
 #ifndef CAPTURE_H
 #define CAPTURE_H
 
@@ -8,7 +7,8 @@
 
 /* TIMER1 + DIO1 capture (both roles). */
 void capture_init(void);
-/* SENSOR input capture into a 64-entry ISR ring (sensor role). */
+/* Before capture_init(). Zero on timeout. */
+int capture_sensor_prepare(void);
 void capture_sensor_enable(void);
 /* GPS PPS capture on its own GPIOTE/PPI channel (master role). */
 void capture_pps_enable(void);

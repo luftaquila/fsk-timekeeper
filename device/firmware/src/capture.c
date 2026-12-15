@@ -2,12 +2,12 @@
 
 #include "config.h"
 #include "board.h"
+#include "errlog.h"
 #include "gpio.h"
 #include "nrf.h"
 
 /* TIMER1 timebase, TIMER2 micros, TIMER3 edge count; SoftDevice never on: all GPIOTE/PPI free. */
 #define CAP_GPIOTE_DIO1 0
-#define CAP_GPIOTE_SENS 1
 #define CAP_GPIOTE_PPS  2
 #define CAP_PPI_DIO1    0
 #define CAP_PPI_SENS    1
@@ -18,10 +18,10 @@
 #define CAP_CC_PPS      3 /* TIMER1->CC[] latched by PPS */
 #define SENSOR_RING_LEN 64u /* power of two */
 
+_Static_assert(SENSOR_THDOWN < SENSOR_THUP && SENSOR_THUP < 64u, "Invalid COMP thresholds");
+
 #define DIO1_PIN (PIN_LORA_DIO1 % 32u)
 #define DIO1_PRT (PIN_LORA_DIO1 / 32u)
-#define SENS_PIN (PIN_SENSOR_IN % 32u)
-#define SENS_PRT (PIN_SENSOR_IN / 32u)
 #define PPS_PIN  (PIN_GPS_PPS % 32u)
 #define PPS_PRT  (PIN_GPS_PPS / 32u)
 
@@ -47,16 +47,16 @@ static uint32_t sensor_count(void)
 }
 
 /* Every edge is counted even while the CPU stalls; pair tick and seq only on a stable snapshot. */
-void GPIOTE_IRQHandler(void)
+void COMP_LPCOMP_IRQHandler(void)
 {
-    if (!NRF_GPIOTE->EVENTS_IN[CAP_GPIOTE_SENS]) { return; }
-    NRF_GPIOTE->EVENTS_IN[CAP_GPIOTE_SENS] = 0;
+    if (!NRF_COMP->EVENTS_DOWN) { return; }
+    NRF_COMP->EVENTS_DOWN = 0;
     uint32_t before = sensor_count();
     uint32_t tick = NRF_TIMER1->CC[CAP_CC_SENS];
     uint32_t seq = sensor_count();
     uint32_t delta = seq - s_sensor_seq;
     if (delta == 0u) { return; } /* a later edge already included by the previous ISR */
-    int unknown = delta != 1u || before != seq || NRF_GPIOTE->EVENTS_IN[CAP_GPIOTE_SENS];
+    int unknown = delta != 1u || before != seq || NRF_COMP->EVENTS_DOWN;
     uint32_t first = s_sensor_seq + 1u;
     s_sensor_seq = seq;
     uint8_t head = s_head;
@@ -105,6 +105,30 @@ void capture_init(void)
     NRF_PPI->CHENSET = (1UL << CAP_PPI_DIO1);
 }
 
+int capture_sensor_prepare(void)
+{
+    gpio_cfg_disconnect(PIN_SENSOR_IN);
+    gpio_cfg_disconnect(PIN(1, 13)); /* U1 pad 21 jumper */
+    NRF_COMP->PSEL = SENSOR_AIN;
+    NRF_COMP->REFSEL = COMP_REFSEL_REFSEL_VDD;
+    NRF_COMP->MODE = (COMP_MODE_MAIN_SE << COMP_MODE_MAIN_Pos) |
+                     (COMP_MODE_SP_High << COMP_MODE_SP_Pos);
+    NRF_COMP->TH = (SENSOR_THDOWN << COMP_TH_THDOWN_Pos) | (SENSOR_THUP << COMP_TH_THUP_Pos);
+    NRF_COMP->EVENTS_READY = 0;
+    NRF_COMP->ENABLE = COMP_ENABLE_ENABLE_Enabled;
+    NRF_COMP->TASKS_START = 1;
+    uint32_t start = board_micros();
+    while (!NRF_COMP->EVENTS_READY) {
+        if ((uint32_t)(board_micros() - start) >= 2000u) {
+            NRF_COMP->TASKS_STOP = 1;
+            NRF_COMP->ENABLE = COMP_ENABLE_ENABLE_Disabled;
+            el_note(EL_HW_TIMEOUT);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 void capture_sensor_enable(void)
 {
     NRF_TIMER3->TASKS_STOP = 1;
@@ -112,18 +136,16 @@ void capture_sensor_enable(void)
     NRF_TIMER3->BITMODE = TIMER_BITMODE_BITMODE_32Bit;
     NRF_TIMER3->TASKS_CLEAR = 1;
     NRF_TIMER3->TASKS_START = 1;
-    gpio_cfg_input_pullup(PIN_SENSOR_IN); /* NPN open collector */
-    NRF_GPIOTE->CONFIG[CAP_GPIOTE_SENS] = gpiote_event(SENS_PIN, SENS_PRT, GPIOTE_CONFIG_POLARITY_HiToLo);
-    NRF_GPIOTE->EVENTS_IN[CAP_GPIOTE_SENS] = 0;
-    NRF_PPI->CH[CAP_PPI_SENS].EEP = (uint32_t)&NRF_GPIOTE->EVENTS_IN[CAP_GPIOTE_SENS];
+    NRF_PPI->CH[CAP_PPI_SENS].EEP = (uint32_t)&NRF_COMP->EVENTS_DOWN;
     NRF_PPI->CH[CAP_PPI_SENS].TEP = (uint32_t)&NRF_TIMER1->TASKS_CAPTURE[CAP_CC_SENS];
     NRF_PPI->FORK[CAP_PPI_SENS].TEP = (uint32_t)&NRF_TIMER3->TASKS_COUNT;
+    NRF_COMP->EVENTS_DOWN = 0;
     NRF_PPI->CHENSET = (1UL << CAP_PPI_SENS);
 
-    NRF_GPIOTE->INTENSET = (1UL << (GPIOTE_INTENSET_IN0_Pos + CAP_GPIOTE_SENS));
-    NVIC_ClearPendingIRQ(GPIOTE_IRQn);
-    NVIC_SetPriority(GPIOTE_IRQn, 3);
-    NVIC_EnableIRQ(GPIOTE_IRQn);
+    NVIC_ClearPendingIRQ(COMP_LPCOMP_IRQn);
+    NVIC_SetPriority(COMP_LPCOMP_IRQn, 3);
+    NRF_COMP->INTENSET = COMP_INTENSET_DOWN_Msk;
+    NVIC_EnableIRQ(COMP_LPCOMP_IRQn);
 }
 
 void capture_pps_enable(void)
@@ -190,26 +212,26 @@ int capture_sensor_get(uint64_t *tick, uint32_t *seq, int *clock_xtal)
 
 int capture_sensor_loss(uint64_t *first_tick, uint64_t *last_tick, uint32_t *first_seq, uint32_t *last_seq)
 {
-    NVIC_DisableIRQ(GPIOTE_IRQn);
-    if (!s_loss_pending) { NVIC_EnableIRQ(GPIOTE_IRQn); return 0; }
+    NVIC_DisableIRQ(COMP_LPCOMP_IRQn);
+    if (!s_loss_pending) { NVIC_EnableIRQ(COMP_LPCOMP_IRQn); return 0; }
     *first_tick = widen(s_loss_first_tick); *last_tick = widen(s_loss_last_tick);
     *first_seq = s_loss_first_seq; *last_seq = s_loss_last_seq;
     int result = s_loss_unknown ? CAPTURE_LOSS_UNKNOWN : CAPTURE_LOSS_KNOWN;
     s_loss_pending = s_loss_unknown = 0;
-    NVIC_EnableIRQ(GPIOTE_IRQn);
+    NVIC_EnableIRQ(COMP_LPCOMP_IRQn);
     return result;
 }
 
 int capture_sensor_checkpoint(uint64_t *tick, uint32_t *seq)
 {
-    NVIC_DisableIRQ(GPIOTE_IRQn);
+    NVIC_DisableIRQ(COMP_LPCOMP_IRQn);
     uint32_t before = sensor_count();
     *tick = capture_now64();
     uint32_t after = sensor_count();
     int empty = before == after && after == s_sensor_seq && s_head == s_tail &&
-                !s_loss_pending && !NRF_GPIOTE->EVENTS_IN[CAP_GPIOTE_SENS];
+                !s_loss_pending && !NRF_COMP->EVENTS_DOWN;
     *seq = s_sensor_seq;
-    NVIC_EnableIRQ(GPIOTE_IRQn);
+    NVIC_EnableIRQ(COMP_LPCOMP_IRQn);
     return empty;
 }
 

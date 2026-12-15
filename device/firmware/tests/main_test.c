@@ -19,7 +19,10 @@ int board_hfclk_xtal(void) { return xtal; }
 uint64_t capture_now64(void) { return 1234567; }
 void capture_init(void) { capture_inits++; }
 void capture_pps_enable(void) {}
-void capture_sensor_enable(void) {}
+static unsigned comp_prepares, sensor_arms;
+static int comp_fail;
+int capture_sensor_prepare(void) { comp_prepares++; return !comp_fail; }
+void capture_sensor_enable(void) { sensor_arms++; }
 void gps_init(void) {}
 static unsigned gps_discards;
 void gps_discard_pending(void) { gps_discards++; }
@@ -330,8 +333,16 @@ int main(void)
     assert(first_init == 0);
     now += RADIO_RESET_BACKOFF_MAX_MS + 1u;
     assert(!retry_bring_up(&retry, 0, now) && capture_inits == first_init);
-    rx_fail = 0; now += RADIO_RESET_BACKOFF_MAX_MS + 1u;
+    assert(!comp_prepares);
+    rx_fail = 0; comp_fail = 1; now += RADIO_RESET_BACKOFF_MAX_MS + 1u;
+    assert(!retry_bring_up(&retry, 0, now) && capture_inits == first_init);
+    assert(comp_prepares == 1 && !sensor_arms);
+    comp_fail = 0; now += RADIO_RESET_BACKOFF_MAX_MS + 1u;
     assert(retry_bring_up(&retry, 0, now) && capture_inits == first_init + 1u);
+    assert(comp_prepares == 2 && sensor_arms == 1);
     puts("PASS main_capture_preserved_on_boot_retry");
+    comp_fail = 1;
+    assert(bring_up(1) == 0 && comp_prepares == 2 && sensor_arms == 1);
+    puts("PASS main_master_skips_comp");
     return 0;
 }
