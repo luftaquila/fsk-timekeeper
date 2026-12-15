@@ -98,12 +98,11 @@
  * them if those are at most this far apart; otherwise they become losses of unknown time. */
 #define SYNC_HOLD_MAX_MS 60000u
 
-/* Skew correction only for a plausible estimate from enough samples and span, <= SKEW_MAX_EXTRAP_MS
+/* Skew correction only for a plausible estimate from enough samples and span, <= SYNC_TTL_MS
  * past the anchor; the raw estimate is still reported so an RC fallback (~10000 ppm) shows. */
 #define SKEW_CLAMP_PPM      100      /* max plausible XO drift; a real XO is < +-40 ppm */
 #define SKEW_MIN_SAMPLES    4u       /* one-way beacon samples required before trusting the slope */
 #define SKEW_MIN_DL_TICKS   8000000u /* min local-tick span of a skew sample (~0.5 s) */
-#define SKEW_MAX_EXTRAP_MS  SYNC_TTL_MS
 
 /* The sensor keeps a record until the beacon's cumulative ACK (a full FIFO folds new captures
  * into one loss range); the master keeps one until the host acks its line. */

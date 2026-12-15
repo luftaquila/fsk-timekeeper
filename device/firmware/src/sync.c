@@ -104,10 +104,15 @@ uint16_t sync_age_ms(const sync_t *s, uint64_t at)
     return age > UINT16_MAX ? UINT16_MAX : (uint16_t)age;
 }
 
+static int anchor_fresh(const sync_t *s, uint64_t at)
+{
+    return s->cur.have && at >= s->cur.local && at - s->cur.local <= (uint64_t)SYNC_TTL_MS * TICKS_PER_MS;
+}
+
 uint8_t sync_health(const sync_t *s, uint64_t at, int xtal)
 {
     uint8_t flags = 0;
-    if (sync_age_ms(s, at) <= SYNC_TTL_MS) { flags |= HEALTH_SYNC_VALID; }
+    if (anchor_fresh(s, at)) { flags |= HEALTH_SYNC_VALID; }
     if (s->skew_valid) { flags |= HEALTH_SKEW_VALID; }
     if (xtal) { flags |= HEALTH_CLOCK_XTAL; }
     return flags;
@@ -117,9 +122,7 @@ uint64_t sync_to_master(const sync_t *s, uint64_t local)
 {
     if (!s->cur.have) { return 0; }
     uint64_t mt = s->cur.off + local;
-    /* Drift-correct only forward of the anchor, within SKEW_MAX_EXTRAP_MS, with a valid skew. */
-    if (s->skew_valid && s->skew_den && local >= s->cur.local &&
-        (local - s->cur.local) <= (uint64_t)SKEW_MAX_EXTRAP_MS * TICKS_PER_MS) {
+    if (s->skew_valid && s->skew_den && anchor_fresh(s, local)) {
         int64_t corr = (int64_t)(local - s->cur.local) * s->skew_num / (int64_t)s->skew_den;
         if (corr >= 0) { mt += (uint64_t)corr; }
         else           { mt -= (uint64_t)(-corr); }
@@ -131,7 +134,7 @@ int sync_stamp(const sync_t *s, uint64_t local, int xtal, uint64_t *master, uint
 {
     if (!s->cur.have || !xtal) { return SYNC_UNKNOWN; }
     if (local >= s->cur.local) {
-        if (local - s->cur.local > (uint64_t)SYNC_TTL_MS * TICKS_PER_MS) { return SYNC_HOLD; }
+        if (!anchor_fresh(s, local)) { return SYNC_HOLD; }
         *master = sync_to_master(s, local);
         *flags = sync_health(s, local, xtal);
         return SYNC_STAMPED;

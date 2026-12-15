@@ -92,7 +92,7 @@ static void on_offer(mac_sensor_t *s, const uint8_t *buf, int n)
         j->phase = SENSOR_JOIN_CONFIRM_READY;
         sync_init(&j->sync);
         /* Seed only from the advertised beacon's first RxDone, cached before the offer. */
-        if (s->hint_valid && s->hint_boot == j->master_boot && s->hint_ctr == floor) {
+        if (s->hint_valid && s->hint_rx && s->hint_boot == j->master_boot && s->hint_ctr == floor) {
             (void)sync_beacon(&j->sync, s->hint.base.seq, s->hint_rx, 1, 0, 0,
                               !!(s->hint.base.flags & BEACON_ADMISSION));
             j->seen_ctr = floor;
@@ -426,6 +426,21 @@ static void radio_recovery(mac_sensor_t *s)
 void mac_sensor_step(mac_sensor_t *s)
 {
     (void)capture_now64(); /* at least once per TIMER1 wrap, beacons or not (capture.h) */
+    uint32_t stops = board_hfxo_stops();
+    int xtal = board_hfclk_xtal();
+    if (!xtal || stops != s->hfxo_stops) {
+        sync_clock_lost(&s->sync);
+        sync_clock_lost(&s->join.sync);
+        memset(&s->roundtrip, 0, sizeof(s->roundtrip));
+        s->hint_rx = 0;
+        s->sync_refresh_rx = 0;
+        s->sync_report_pending = 0;
+        if (xtal) {
+            /* Discard the beacon cycle spanning the clock switch. */
+            s->hfxo_stops = stops;
+            s->tx_slots = 0;
+        }
+    }
     /* Retire join backoff without a beacon: half a millis period later it would look future. */
     if (s->join_retry_pending && (int32_t)(board_millis() - s->retry_join_ms) >= 0) {
         s->join_retry_pending = 0;
@@ -451,14 +466,6 @@ void mac_sensor_step(mac_sensor_t *s)
     if (n >= WIRE_BEACON && SEC_VT_TYPE(buf[0]) == PKT_TYPE_BEACON) { on_beacon(s, buf, n); }
     else if (n == WIRE_OFFER && SEC_VT_TYPE(buf[0]) == PKT_TYPE_OFFER) { on_offer(s, buf, n); }
 
-    uint32_t stops = board_hfxo_stops();
-    if (!board_hfclk_xtal() || stops != s->hfxo_stops) {
-        /* Need fresh anchors even if the HFXO already restarted: old skew can't span the switch. */
-        s->hfxo_stops = stops;
-        sync_clock_lost(&s->sync);
-        sync_clock_lost(&s->join.sync);
-        memset(&s->roundtrip, 0, sizeof(s->roundtrip));
-    }
     if (s->have_session && !s->timing_ready) {
         uint64_t now = capture_now64();
         if (sync_health(&s->sync, now, board_hfclk_xtal()) == HEALTH_EVENT_REQUIRED) {
