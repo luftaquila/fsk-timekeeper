@@ -369,6 +369,25 @@ it("preserves existing frozen calibration when imported without PPS", async () =
 const reviewedEvent = n => ({seq:n,kind:"capture",master_boot_id:"500",sensor_boot_id:"600",node_id:"ABCDEF01",
   capture_seq:n,master_tick:String(BigInt(n)*16000000n),hseq:n,received_at:1});
 
+it.each(["DNS", "DNF", "DSQ"])("keeps untimed %s evidence empty across backup and restore", async (classification) => {
+  const { timing, history } = await boot();
+  for (let n = 1; n <= 6; n++) {
+    const row = reviewedEvent(n);
+    delete row.seq;
+    await eventLog.ingestLine({ rows: [row], masterBootId: "500", hseq: n }, 1);
+    if (n === 2) assert.equal(await timing.classify(classification), true);
+  }
+  const text = await history.recoveryJson();
+  const [run] = (await backup.unpack(text)).runs;
+  assert.equal(run.cursor, 2);
+  assert.equal(run.throughSeq, run.cursor);
+  const restored = await boot();
+  await restored.history.importJson(recoveryFile(text));
+  const data = await backup.unpack(await restored.history.recoveryJson());
+  assert.equal(data.events.length, 6);
+  assert.deepEqual(data.runs[0].evidenceSeqs, []);
+});
+
 it("preserves exact evidence membership and source order across partial overlap, reload and repeated exports", async () => {
   for (const existingOrder of [[2],[3,2],[2,99,3]]) {
     let {history}=await boot();

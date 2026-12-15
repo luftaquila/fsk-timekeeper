@@ -118,7 +118,7 @@ export function createClassifiedRun({ mode, note = "", classification, cursor = 
   return {
     schema: RUN_SCHEMA, radioProto: RADIO_PROTO_VERSION, usbProto: USB_PROTO_VERSION,
     runId: uuid(), mode, note, classification,
-    boundaryTick: null, masterBootId: null, nodes: {}, cursor,
+    boundaryTick: null, masterBootId: null, nodes: {}, cursor, throughSeq: cursor,
     lapTarget: null, debounceMs: DEFAULT_DEBOUNCE_MS,
     armed: false, closed: true, verification: "pending",
     startTick: null, finishTick: null, crossingTicks: [],
