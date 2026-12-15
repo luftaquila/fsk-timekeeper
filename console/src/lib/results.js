@@ -19,7 +19,7 @@ export function spanNs(run, a, b, source = null) {
   return durationNs(pointsFor(run, [a, b], source), a, b);
 }
 
-// The result: sprint F1 − S1; laps last − first crossing, void once a loss made it invalid.
+// The result: sprint F1 − S1; laps last − first crossing, only while verified.
 export function resultNs(run, source = null) {
   if (!run) return null;
   if (run.durationNs != null) return BigInt(run.durationNs);
