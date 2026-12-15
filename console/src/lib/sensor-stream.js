@@ -1,12 +1,9 @@
-/* One sensor's evidence for a run, walked in capture_seq (= capture-time) order from the START
- * checkpoint. Every edge through `known` is delivered or loss-covered; only missing records stop
- * the walk. A hole may hide edges at lo < t <= hi (hi null until known, Infinity if open-ended). */
 import { FLAG_HEALTHY, FLAG_TIME_UNKNOWN, NODE_MASTER } from "./protocol";
 
 const HALF = 0x80000000;
 const KIND_ORDER = { capture: 0, loss: 1, checkpoint: 2 };
 
-const HOLE_REASON = {
+const GAP_REASON = {
   loss: "Capture Loss",
   unknownLoss: "Capture Loss (Time Unknown)",
   unhealthy: "Invalid Capture Clock",
@@ -18,7 +15,7 @@ const HOLE_REASON = {
 const distance = (seq, base) => (seq - base) >>> 0;
 const tickOf = (row, field = "master_tick") => BigInt(row[field]);
 const healthy = (row) => (row.flags & FLAG_HEALTHY) === FLAG_HEALTHY && !(row.flags & FLAG_TIME_UNKNOWN);
-const max = (a, b) => (a == null ? b : b == null ? a : a > b ? a : b);
+const max = (a, b) => (a == null || b > a ? b : a);
 
 // First timebase-end record of the run's master session at or after the boundary.
 export function masterTimebaseEnd(run, rows) {
@@ -32,141 +29,103 @@ export function masterTimebaseEnd(run, rows) {
   return end;
 }
 
-// -> { node_id, role, known, edges: [{tick, row}], holes: [{lo, hi, reason}] }
-export function sensorStream(run, node, rows, { sessionEnd = null } = {}) {
+export function sensorCrossings(run, node, rows, { after, debounceTicks, sessionEnd }) {
   const src = run.nodes[node];
   const boundary = BigInt(run.boundaryTick);
-  const holes = [];
-  const edges = [];
-  const mine = rows.filter((row) => row.node_id === node && row.master_boot_id === run.masterBootId);
-  const markers = rows
-    .filter((row) => row.kind === "quarantine" && (row.node_id === node || row.node_id === "*") && (row.master_boot_id == null || row.master_boot_id === run.masterBootId))
-    .map((row) => row.seq);
-  const current = mine
-    .filter((row) => row.sensor_boot_id === src.boot && KIND_ORDER[row.kind] != null && distance(row.capture_seq, src.seq) < HALF)
-    .sort(
-      (a, b) =>
-        distance(a.capture_seq, src.seq) - distance(b.capture_seq, src.seq) || KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.seq - b.seq,
-    );
-  const delivered = new Set(current.filter((row) => row.kind === "capture" && healthy(row)).map((row) => distance(row.capture_seq, src.seq)));
-  const rebooted = mine.some(
-    (row) => row.sensor_boot_id !== src.boot && KIND_ORDER[row.kind] != null && !(row.flags & FLAG_TIME_UNKNOWN) && tickOf(row) >= boundary,
-  );
-  const ended = run.closed || sessionEnd != null || rebooted;
+  const order = (a, b) =>
+    distance(a.capture_seq, src.seq) - distance(b.capture_seq, src.seq) || KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.seq - b.seq;
+  const current = [];
+  const markers = [];
+  let rebooted = false;
+  let unordered = false;
+  for (const row of rows) {
+    if (row.kind === "quarantine") {
+      if ((row.node_id === node || row.node_id === "*") && (row.master_boot_id == null || row.master_boot_id === run.masterBootId)) markers.push(row.seq);
+      continue;
+    }
+    if (row.node_id !== node || row.master_boot_id !== run.masterBootId || KIND_ORDER[row.kind] == null) continue;
+    if (row.sensor_boot_id !== src.boot) {
+      if (!(row.flags & FLAG_TIME_UNKNOWN) && tickOf(row) >= boundary) rebooted = true;
+      continue;
+    }
+    if (distance(row.capture_seq, src.seq) >= HALF) continue;
+    if (current.length && order(current.at(-1), row) > 0) unordered = true;
+    current.push(row);
+  }
+  if (unordered) current.sort(order);
 
+  const ended = run.closed || sessionEnd != null || rebooted;
+  const accepted = [];
   let next = 1;
-  let known = boundary - 1n;
-  let last = null;
-  let pend = null;
+  let lastTick = null;
   let lastSeq = src.cpSeq ?? run.cursor ?? 0;
-  const openPend = (reason) => {
-    if (!pend) pend = { lo: last ?? boundary - 1n, reason };
-  };
-  const closePend = (hi) => {
-    if (pend) holes.push({ lo: pend.lo, hi, reason: pend.reason });
-    pend = null;
-  };
-  const orderFault = (t) => {
-    const lo = (t < last ? t : last) - 1n;
-    holes.push({ lo: pend && pend.lo < lo ? pend.lo : lo, hi: Infinity, reason: HOLE_REASON.order });
-    pend = null;
-  };
+  let delivered;
+  let pending = null;
+  let gap = null;
+
+  // A gap covers (lo, hi]. A clock reversal can move it before already accepted crossings.
+  function markGap(lo, hi, reason, master = false) {
+    if (hi != null && hi <= after) return;
+    if (gap && gap.lo <= lo) return;
+    while (accepted.length && accepted.at(-1) > lo) accepted.pop();
+    if (typeof hi === "bigint" && accepted.length && hi - accepted.at(-1) < debounceTicks) return;
+    gap = { lo, hi, reason, master };
+  }
+  function closePending(hi) {
+    if (pending) markGap(lastTick ?? boundary - 1n, hi, pending);
+    pending = null;
+  }
 
   for (const row of current) {
     const d = distance(row.capture_seq, src.seq);
-    const isCheckpoint = row.kind === "checkpoint";
-    if (isCheckpoint ? d > next - 1 : d > next) {
+    const checkpoint = row.kind === "checkpoint";
+    if (checkpoint ? d >= next : d > next) {
       const quarantined = markers.some((seq) => seq > lastSeq && seq < row.seq);
-      openPend(quarantined ? HOLE_REASON.quarantine : HOLE_REASON.loss);
+      pending ??= quarantined ? GAP_REASON.quarantine : GAP_REASON.loss;
       if (!quarantined && !ended) break;
-      next = isCheckpoint ? d + 1 : d;
+      next = checkpoint ? d + 1 : d;
     }
-    if (row.kind === "capture") {
-      if (d < next) continue;
-      if (!healthy(row)) {
-        openPend(HOLE_REASON.unhealthy);
-      } else {
-        const t = tickOf(row);
-        if (last != null && t <= last) {
-          orderFault(t);
-          break;
-        }
-        closePend(t);
-        if (t >= boundary) edges.push({ tick: t, row });
-        known = max(known, t);
-        last = t;
-      }
-      next = d + 1;
-      lastSeq = row.seq;
-    } else if (row.kind === "loss") {
+
+    if (row.kind === "loss") {
       const end = distance(row.end_seq, src.seq);
       if (end < next) continue;
-      let covered = end - Math.max(d, next) + 1 <= delivered.size;
-      for (let k = Math.max(d, next); covered && k <= end; k++) covered = delivered.has(k);
-      if (covered) continue;
+      delivered ??= new Set(current.filter((r) => r.kind === "capture" && healthy(r)).map((r) => distance(r.capture_seq, src.seq)));
+      let missing = next;
+      while (missing <= end && delivered.has(missing)) missing++;
+      if (missing > end) continue;
+      next = end + 1;
       if (row.flags & FLAG_TIME_UNKNOWN) {
-        openPend(HOLE_REASON.unknownLoss);
+        pending ??= GAP_REASON.unknownLoss;
       } else {
         const t = tickOf(row);
-        const te = tickOf(row, "end_tick");
-        closePend(t);
-        holes.push({ lo: last != null && last > t - 1n ? last : t - 1n, hi: te, reason: HOLE_REASON.loss });
-        known = max(known, te);
-        last = max(last, te);
+        const endTick = tickOf(row, "end_tick");
+        closePending(t);
+        markGap(max(lastTick, t - 1n), endTick, GAP_REASON.loss);
+        lastTick = max(lastTick, endTick);
       }
-      next = end + 1;
-      lastSeq = row.seq;
     } else {
-      if (d !== next - 1 || !healthy(row)) continue;
-      const t = tickOf(row);
-      if (last != null && t < last) {
-        orderFault(t);
-        break;
+      const valid = healthy(row);
+      if (checkpoint ? d !== next - 1 || !valid : d < next) continue;
+      next = d + 1;
+      if (!valid) {
+        pending ??= GAP_REASON.unhealthy;
+      } else {
+        const t = tickOf(row);
+        if (lastTick != null && (t < lastTick || (!checkpoint && t === lastTick))) {
+          markGap(t - 1n, Infinity, GAP_REASON.order);
+          pending = null;
+          break;
+        }
+        closePending(t);
+        if (!checkpoint && !gap && t > after && (!accepted.length || t - accepted.at(-1) >= debounceTicks)) accepted.push(t);
+        lastTick = t;
       }
-      closePend(t);
-      known = max(known, t);
-      last = max(last, t);
-      lastSeq = row.seq;
     }
+    lastSeq = row.seq;
   }
-  closePend(ended ? Infinity : null);
 
-  if (rebooted) holes.push({ lo: known, hi: Infinity, reason: HOLE_REASON.reboot });
-  if (sessionEnd) holes.push({ lo: known, hi: Infinity, reason: sessionEnd, master: true });
-  return { node_id: node, role: src.role, known, edges, holes };
-}
-
-// Leading-edge debounce and hole significance above `after` (exclusive): a hole wholly inside
-// [c, c + D) of the last accepted c is harmless; the first other hole cuts (no crossing accepted
-// above). final: the hole's end is known (hi not null).
-export function acceptCrossings(stream, { after, debounceTicks }) {
-  const items = [
-    ...stream.edges.map((e) => ({ at: e.tick, order: 0, edge: e })),
-    ...stream.holes.map((h) => ({ at: h.lo, order: 1, hole: h })),
-  ].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.order - b.order));
-  const accepted = [];
-  let c = null;
-  let cut = null;
-  let final = false;
-  let cutHole = null;
-  for (const item of items) {
-    if (item.edge) {
-      const t = item.edge.tick;
-      if (t <= after) continue;
-      if (c == null || t - c >= debounceTicks) {
-        accepted.push(t);
-        c = t;
-      }
-      continue;
-    }
-    const { lo, hi } = item.hole;
-    if (typeof hi === "bigint" && hi <= after) continue;
-    const from = lo > after ? lo : after;
-    if (typeof hi === "bigint" && c != null && c <= from && hi - c < debounceTicks) continue;
-    cut = from;
-    final = hi !== null;
-    cutHole = item.hole;
-    break;
-  }
-  return { accepted, cut, final, cutHole };
+  closePending(ended ? Infinity : null);
+  if (rebooted) markGap(max(lastTick, boundary - 1n), Infinity, GAP_REASON.reboot);
+  else if (sessionEnd) markGap(max(lastTick, boundary - 1n), Infinity, sessionEnd, true);
+  return { node_id: node, role: src.role, accepted, gap };
 }
