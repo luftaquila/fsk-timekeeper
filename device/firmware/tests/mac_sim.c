@@ -212,7 +212,7 @@ int capture_sensor_get(uint64_t *tick, uint32_t *seq, int *clock_xtal)
 
 int capture_sensor_loss(uint64_t *first_tick, uint64_t *last_tick, uint32_t *first_seq, uint32_t *last_seq)
 {
-    if (!cur->loss_pending) { return 0; }
+    if (!cur->loss_pending || cur->rt != cur->rh) { return 0; }
     *first_tick = cur->loss_first_tick; *last_tick = cur->loss_last_tick;
     *first_seq = cur->loss_first; *last_seq = cur->loss_last;
     cur->loss_pending = 0;
@@ -1127,6 +1127,82 @@ static void hfxo_stop(void)
     printf("PASS hfxo_stop\n");
 }
 
+static uint64_t tx_stop_us;
+static void hfxo_tx_hook(uint64_t us)
+{
+    node_t *n = &nodes[1];
+    if (us < 30000000u) { return; }
+    if (!tx_stop_us && n->transmitting && n->s.tx_busy && n->now_us <= us && n->tx_end > us + 20000u) {
+        assert(n->s.sync.skew_valid && n->s.roundtrip.pending);
+        tx_stop_us = us;
+        n->hfxo_stops++;
+        n->xtal = 0;
+    }
+    if (us == tx_stop_us + 10000u) {
+        assert(n->s.tx_busy);
+        n->xtal = 1;
+        n->tick_base += 1600u;
+        isr_edge(n, us);
+    }
+}
+
+static void hfxo_tx(void)
+{
+    add_node(1, 0, 0, 0);
+    add_node(0, 0x0D2243B0u, 0, 0);
+    edge_at(1, 45000000u);
+    run(50000000u, hfxo_tx_hook);
+    assert(tx_stop_us && nodes[1].s.sync.skew_valid);
+    unsigned losses = 0;
+    for (unsigned j = 0; j < n_recs; j++) {
+        if (recs[j].kind == 'K' || recs[j].seq != 1) { continue; }
+        assert(recs[j].kind == 'L' && (recs[j].flags & EVENT_TIME_UNKNOWN));
+        losses++;
+    }
+    assert(losses == 1);
+    unsigned interp, lost;
+    check_records(1, 45000000u, TOL_TICKS, &interp, &lost);
+    assert(lost == 0);
+    printf("PASS hfxo_tx\n");
+}
+
+static uint64_t rx_restart_us;
+static void hfxo_rx_hook(uint64_t us)
+{
+    node_t *n = &nodes[1];
+    if (us == rx_restart_us + STEP_US) {
+        assert(!n->s.sync.have_prev && !n->s.hint_rx && !n->s.tx_slots);
+    }
+    if (rx_restart_us || n->s.tx_busy || n->now_us > us) { return; }
+    n->now_us = us;
+    deliver(n);
+    if (!n->have_pkt || SEC_VT_TYPE(n->pkt[0]) != PKT_TYPE_BEACON) { return; }
+    assert(n->dio1 && n->s.timing_ready);
+    /* RxDone was latched before the restart, but the MAC reads it afterwards. */
+    if (n->xtal) { n->hfxo_stops++; }
+    n->xtal = 1;
+    n->tick_base += 1600u;
+    rx_restart_us = us;
+    for (unsigned i = 4; i <= 10; i++) { edge_at(1, us + i * 1000000u + 40000u); }
+}
+
+static void hfxo_rx(int prolonged)
+{
+    add_node(1, 0, 0, 0);
+    add_node(0, 0x0D2243B0u, 0, 0);
+    run(30000000u, NULL);
+    if (prolonged) { nodes[1].hfxo_stops++; nodes[1].xtal = 0; }
+    run(50000000u, hfxo_rx_hook);
+    assert(rx_restart_us && nodes[1].s.sync.skew_valid);
+    unsigned interp, lost;
+    check_records(1, rx_restart_us, 0, &interp, &lost);
+    assert(lost == 1);
+    for (unsigned j = 0; j < n_recs; j++) {
+        if (recs[j].kind == 'L') { assert(recs[j].seq == 1 && (recs[j].flags & EVENT_TIME_UNKNOWN)); }
+    }
+    printf("PASS hfxo_rx%s\n", prolonged ? "_long" : "");
+}
+
 static void xtal_lost_hook(uint64_t us)
 {
     if (us == 30000000u) { nodes[1].xtal = 0; } /* the crystal stays down */
@@ -1827,6 +1903,9 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "reboot_full")) { reboot(0, 5); }
     else if (!strcmp(argv[1], "ev_wrap")) { ev_wrap(); }
     else if (!strcmp(argv[1], "hfxo_stop")) { hfxo_stop(); }
+    else if (!strcmp(argv[1], "hfxo_tx")) { hfxo_tx(); }
+    else if (!strcmp(argv[1], "hfxo_rx")) { hfxo_rx(0); }
+    else if (!strcmp(argv[1], "hfxo_rx_long")) { hfxo_rx(1); }
     else if (!strcmp(argv[1], "xtal_lost")) { xtal_lost(); }
     else if (!strcmp(argv[1], "faults")) { faults(); }
     else if (!strcmp(argv[1], "session_replay")) { session_replay(); }

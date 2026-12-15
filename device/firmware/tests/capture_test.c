@@ -113,6 +113,17 @@ int main(void)
     puts("PASS capture_snapshot_races");
 
     reset(); arm();
+    assert(!capture_sensor_get(&tick, &seq, &xtal));
+    edge(100); COMP_LPCOMP_IRQHandler();
+    edge(200); edge(300); COMP_LPCOMP_IRQHandler();
+    assert(!capture_sensor_loss(&tick, &end, &seq, &last));
+    assert(capture_sensor_get(&tick, &seq, &xtal) && seq == 1 && tick == 100);
+    assert(capture_sensor_loss(&tick, &end, &seq, &last) == CAPTURE_LOSS_UNKNOWN);
+    assert(seq == 2 && last == 3);
+    assert(capture_sensor_checkpoint(&tick, &seq) && seq == 3);
+    puts("PASS capture_before_loss");
+
+    reset(); arm();
     for (unsigned i = 1; i <= 70; i++) { edge(i * 100); COMP_LPCOMP_IRQHandler(); }
     for (unsigned i = 1; i <= 63; i++) {
         assert(capture_sensor_get(&tick, &seq, &xtal) && seq == i && tick == i * 100);

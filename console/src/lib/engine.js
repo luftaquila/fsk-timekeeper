@@ -21,12 +21,9 @@
  *   throughSeq: number,                                // last event-log seq evaluated
  *   imported?, evidenceSeqs?,                          // backup import: flag, remapped evidence seqs
  * }
- * A crossing counts as soon as it is received; nothing waits for another report, since its
- * sensor's earlier records are all in by then. A hole that may hide a crossing the result needs
- * makes the run invalid once its end is known. A capture out of order opens such a hole below the
- * crossings already taken and withdraws them.
+ * A gap that may hide a required crossing makes the result pending until bounded or closed.
  */
-import { sensorStream, acceptCrossings, masterTimebaseEnd } from "./sensor-stream";
+import { sensorCrossings, masterTimebaseEnd } from "./sensor-stream";
 import { FLAG_HEALTHY, FLAG_TIME_UNKNOWN, RADIO_PROTO_VERSION, USB_PROTO_VERSION } from "./protocol";
 import { MASTER_TICKS_PER_MS } from "./event-timing";
 import { WIRELESS_STATUS_MAX_AGE_MS, DEFAULT_DEBOUNCE_MS, RESULT_CLASSIFICATIONS, MODES } from "./constants";
@@ -121,7 +118,7 @@ export function createClassifiedRun({ mode, note = "", classification, cursor = 
   return {
     schema: RUN_SCHEMA, radioProto: RADIO_PROTO_VERSION, usbProto: USB_PROTO_VERSION,
     runId: uuid(), mode, note, classification,
-    boundaryTick: null, masterBootId: null, nodes: {}, cursor,
+    boundaryTick: null, masterBootId: null, nodes: {}, cursor, throughSeq: cursor,
     lapTarget: null, debounceMs: DEFAULT_DEBOUNCE_MS,
     armed: false, closed: true, verification: "pending",
     startTick: null, finishTick: null, crossingTicks: [],
@@ -174,10 +171,9 @@ function tickText(v) {
   return v === Infinity ? "inf" : v == null ? null : String(v);
 }
 
-function reasonOf(cut) {
-  const hole = cut.cutHole || {};
-  const reason = hole.master ? hole.reason : `Sensor ${cut.node_id}: ${hole.reason}`;
-  return { node_id: hole.master ? "0" : cut.node_id, role: cut.role, reason, lo: tickText(hole.lo), hi: tickText(hole.hi) };
+function reasonOf({ node_id, role, gap }) {
+  const reason = gap.master ? gap.reason : `Sensor ${node_id}: ${gap.reason}`;
+  return { node_id: gap.master ? "0" : node_id, role, reason, lo: tickText(gap.lo), hi: tickText(gap.hi) };
 }
 
 // Evaluate a run on every stored row since its cursor (pure) -> { run, crossings, laps }
@@ -186,11 +182,9 @@ export function evaluateRun(run, rows, { now = Date.now() } = {}) {
   const debounceTicks = BigInt(run.debounceMs) * MASTER_TICKS_PER_MS;
   const timebaseEnd = masterTimebaseEnd(run, rows);
   const sessionEnd = run.masterSessionEnded?.reason || (timebaseEnd != null ? MASTER_TIMEBASE_ENDED : null);
-  const streams = Object.keys(run.nodes).map((node) => sensorStream(run, node, rows, { sessionEnd }));
-  // The role's sensor: its crossings above `after` and the first hole that may hide one.
   const role = (name, after) => {
-    const stream = streams.find((s) => s.role === name);
-    return { node_id: stream.node_id, role: name, ...acceptCrossings(stream, { after, debounceTicks }) };
+    const node = Object.keys(run.nodes).find((id) => run.nodes[id].role === name);
+    return sensorCrossings(run, node, rows, { after, debounceTicks, sessionEnd });
   };
   const crossings = [];
   const show = (r) => {
@@ -198,13 +192,13 @@ export function evaluateRun(run, rows, { now = Date.now() } = {}) {
   };
 
   let state = "pending";
-  let faultCut = null;
+  let faultSource = null;
   let startTick = null;
   let finishTick = null;
   let crossingTicks = [];
   const invalid = (r) => {
     state = "invalid";
-    faultCut = r;
+    faultSource = r;
   };
 
   const start = role("start", boundary - 1n);
@@ -216,15 +210,15 @@ export function evaluateRun(run, rows, { now = Date.now() } = {}) {
     if (target && ticks.length >= target + 1) {
       state = "verified";
       crossingTicks = ticks.slice(0, target + 1); // crossings past the target are no laps
-    } else if (start.final) {
+    } else if (start.gap?.hi != null) {
       invalid(start);
-    } else if (ticks.length >= 2 && start.cut == null) {
+    } else if (ticks.length >= 2 && !start.gap) {
       state = "verified"; // so far: the run stays open until its target or Stop
     }
   } else {
     const s1 = start.accepted[0] ?? null;
     if (s1 == null) {
-      if (start.final) invalid(start);
+      if (start.gap?.hi != null) invalid(start);
     } else {
       // Finish edges at or before the first start are dropped before debouncing (no warning).
       const finish = role("finish", s1);
@@ -234,7 +228,7 @@ export function evaluateRun(run, rows, { now = Date.now() } = {}) {
       if (f1 != null) {
         state = "verified";
         finishTick = String(f1);
-      } else if (finish.final) {
+      } else if (finish.gap?.hi != null) {
         invalid(finish);
         startTick = null;
       }
@@ -247,7 +241,7 @@ export function evaluateRun(run, rows, { now = Date.now() } = {}) {
   let next = { ...run, verification: state, startTick, finishTick, crossingTicks };
   if (decided) next = { ...next, armed: false, closed: true };
   if (next.recordedAt == null && hasResult(next)) next.recordedAt = now;
-  if (state === "invalid") next.fault = run.fault || makeFault(run, [reasonOf(faultCut)], "measurement", now);
+  if (state === "invalid") next.fault = run.fault || makeFault(run, [reasonOf(faultSource)], "measurement", now);
   else if (state === "verified") next.fault = null;
 
   const laps = crossingTicks.slice(1).map((tick, i) => ({ startTick: crossingTicks[i], endTick: tick }));

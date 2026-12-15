@@ -85,6 +85,12 @@ static void stamping_and_hold(void)
     sync_t s; sync_init(&s); warm(&s, ppb, sb, mb);
     assert(s.cur.have && s.skew_valid);
     uint64_t master; uint8_t flags;
+    uint64_t limit = s.cur.local + (uint64_t)SYNC_TTL_MS * TICKS_PER_MS;
+    assert(sync_stamp(&s, limit, 1, &master, &flags) == SYNC_STAMPED);
+    assert(flags == HEALTH_EVENT_REQUIRED && master != limit + s.cur.off);
+    assert(sync_age_ms(&s, limit + 1) == SYNC_TTL_MS);
+    assert(!(sync_health(&s, limit + 1, 1) & HEALTH_SYNC_VALID));
+    assert(sync_stamp(&s, limit + 1, 1, &master, &flags) == SYNC_HOLD);
     assert(sync_stamp(&s, local(14000000u, ppb, sb), 1, &master, &flags) == SYNC_STAMPED);
     assert(flags == HEALTH_EVENT_REQUIRED);
     near(master, mb + 14000000u * 16u, 3);

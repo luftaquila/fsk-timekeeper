@@ -1,4 +1,4 @@
-// Store-level integration on fake-indexeddb: fake master -> event log -> ack -> engine -> history.
+// Store-level integration on fake-indexeddb: fake master -> event log -> engine -> history.
 import "fake-indexeddb/auto";
 import { describe, it, beforeEach, vi } from "vitest";
 import assert from "node:assert/strict";
@@ -82,6 +82,23 @@ async function mapSprint(device, settings) {
   settings.setMapping(a, { role: "start" });
   settings.setMapping(b, { role: "finish" });
   return { fake, a, b };
+}
+
+async function startCaptures(mode = "sprint") {
+  const { device, settings, timing, history } = await boot();
+  const { fake, a, b } = await mapSprint(device, settings);
+  fake.setPeriodicCheckpoints(false);
+  assert.equal(await timing.start(mode), true);
+  const run = timing.run;
+  const t = BigInt(run.boundaryTick) + 16000n;
+  let hseq = 100;
+  const capture = (node, seq, tick) => {
+    const sensor = run.nodes[node];
+    const body = `E ${++hseq} ${node} C ${hseq} 7 ${run.masterBootId} ${sensor.boot} 100 -60.00 8.00 ${sensor.seq + seq} 1 ${tick}`;
+    return device.handleLine(`${body} ${crc32Hex(body)}`);
+  };
+  await capture(a, 1, t);
+  return { device, timing, history, fake, capture, a, b, t };
 }
 
 describe("pipeline with the fake master", () => {
@@ -447,11 +464,72 @@ describe("pipeline with the fake master", () => {
     }
   });
 
+  it.each(["Stop", "classification", "boot", "version"])("includes the pending finish before %s and excludes subsequent evidence", async (action) => {
+    const { device, timing, capture, b, t } = await startCaptures();
+    try {
+      const finish = capture(b, 1, t + 160000000n);
+      const close = {
+        Stop: () => timing.stop(),
+        classification: () => timing.classify("DSQ"),
+        boot: () => device.handleLine("T 00000000000000000000000000000000 0 510"),
+        version: () => device.handleLine("I FSK-WL 6 1.0.0 0123456789ABCDEF M 17 922900 7 250.00 16000 0 12 1"),
+      }[action]();
+      await Promise.all([finish, close, capture(b, 2, t + 159999999n)]);
+      await runLog.flush();
+      const stored = (await getAll(eventLog.getDb(), runLog.STORE_RUNS)).find(r => r.runId === timing.run.runId);
+      assert.equal(stored.closed, true);
+      assert.equal(stored.verification, "verified");
+      assert.equal(stored.durationNs, "10000000000");
+      assert.equal(stored.throughSeq, eventLog.since(stored.cursor).find(r => r.hseq === 102).seq);
+      assert.equal(stored.classification, action === "classification" ? "DSQ" : null);
+    } finally {
+      await device.disconnect();
+    }
+  });
+
+  it("withdraws a contradicted sprint before Stop even when the ACK write is blocked", async () => {
+    const { device, timing, fake, capture, b, t } = await startCaptures();
+    let release;
+    const blocked = new Promise(resolve => { release = resolve; });
+    try {
+      await capture(b, 1, t + 160000000n);
+      const recorded = timing.run.recordedAt;
+      assert.equal(timing.run.verification, "verified");
+      const spy = vi.spyOn(fake, "write").mockReturnValueOnce(blocked);
+      const line = capture(b, 2, t + 159999999n);
+      await waitFor(() => spy.mock.calls.length);
+      await timing.stop();
+      release(true);
+      await line;
+      assert.equal(runLog.active().verification, "invalid");
+      assert.equal(runLog.active().recordedAt, recorded);
+    } finally {
+      release(false);
+      await device.disconnect();
+    }
+  });
+
+  it("keeps only the earlier laps without a total when Stop leaves a capture missing", async () => {
+    const { device, timing, history, capture, a, t } = await startCaptures("laps");
+    try {
+      await capture(a, 2, t + 160000000n);
+      await Promise.all([capture(a, 4, t + 480000000n), timing.stop()]);
+      const record = history.exportData().History[0];
+      assert.equal(record.Status, "Invalid");
+      assert.equal(record["Lap Summary"].Total, "-");
+      assert.equal(runLog.active().durationNs, null);
+      assert.deepEqual(timing.lapRows, [{ ns: 10000000000n }]);
+    } finally {
+      await device.disconnect();
+    }
+  });
+
   it("acks every event, decides a sprint on its two first crossings, freezes the calibration and records it", { timeout: 20000 }, async () => {
     const { device, settings, timing, history } = await boot();
     const { fake, a, b } = await mapSprint(device, settings);
     assert.equal(device.contract.ok, true);
-    await waitFor(() => device.ppsEdges.length >= 2, 4000); // S1 inside PPS coverage
+    await waitFor(() => device.ppsEdges.length >= 2, 4000);
+    fake.setGps({ valid: false });
     assert.equal(timing.qualityFor("sprint").ok, true, JSON.stringify(timing.qualityFor("sprint").reasons));
     assert.equal(await timing.start("sprint", "car 7"), true, toasts.error.join(" | "));
     assert.equal(timing.lightColor, "green");
@@ -464,9 +542,8 @@ describe("pipeline with the fake master", () => {
     await waitFor(() => timing.run.verification === "verified");
     assert.equal(timing.run.closed, false);
     assert.equal(timing.lightColor, "green");
-    // Frozen on arrival from the edges at hand: F1 interpolated or, before the next edge, extrapolated.
     assert.notEqual(timing.run.durationNs, null);
-    assert.match(timing.run.calibration.method, /^gps(-extrapolated)?$/);
+    assert.equal(timing.run.calibration.method, "nominal");
     const result = ms(timing.run.durationNs);
     assert.ok(result >= 1000 && result <= 1002, `result ${result}`);
     await waitFor(() => history.rows[0].durationNs != null);
@@ -480,7 +557,7 @@ describe("pipeline with the fake master", () => {
     const exported = history.exportData().History[0];
     assert.equal(exported.Result, formatDuration(timing.resultNs));
     assert.equal(exported.Status, "OK");
-    assert.equal(exported.Calibration, "GPS");
+    assert.equal(exported.Calibration, "None");
     assert.deepEqual(Object.keys(exported), ["Date", "Mode", "Note", "Result", "Status", "Calibration"]);
 
     await waitFor(() => fake.queueLength === 0);
@@ -549,9 +626,9 @@ describe("pipeline with the fake master", () => {
   it("a run decided just before a master reboot freezes with that boot's stored PPS edges", { timeout: 20000 }, async () => {
     const { device, settings, timing } = await boot();
     const { fake, a, b } = await mapSprint(device, settings);
-    await waitFor(() => device.ppsEdges.length >= 2, 4000);
+    await waitFor(() => device.ppsEdges.length >= 9, 11000);
     assert.equal(await timing.start("sprint", "rb"), true, toasts.error.join(" | "));
-    fake.setGps({ valid: false }); // no qualified edge after the result: the freeze waits
+    fake.setGps({ valid: false });
     fake.crossing(a);
     fake.crossing(b, { offsetMs: 1000 });
     await waitFor(() => timing.run.verification === "verified");
@@ -743,7 +820,7 @@ describe("pipeline with the fake master", () => {
     const { device, settings, timing, history } = await boot();
     const { fake, a, b } = await mapSprint(device, settings);
     fake.setGps({ ppb: 500000 });
-    await waitFor(() => device.ppsEdges.length >= 3, 6000);
+    await waitFor(() => device.ppsEdges.length >= 9, 11000);
     assert.equal(await timing.start("sprint", "gps"), true, toasts.error.join(" | "));
     assert.match(timing.run.startedUtc, /^\d{4}-\d{2}-\d{2}T/);
     assert.equal(timing.run.gpsAtStart.ppb, 500000);
@@ -754,6 +831,7 @@ describe("pipeline with the fake master", () => {
     assert.ok(["gps", "gps-extrapolated"].includes(timing.run.calibration.method));
     await waitFor(() => history.rows[0].durationNs != null);
     assert.equal(ms(resultNs(history.rows[0])), 1999);
+    assert.equal(history.exportData().History[0].Calibration, "GPS");
     await device.disconnect();
   });
 

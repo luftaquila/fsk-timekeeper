@@ -405,6 +405,35 @@ describe("dependency intervals and holes", () => {
     assert.match(r.run.fault.reasons[0].reason, /Out of Order/);
   });
 
+  it("withdraws only the crossings at or beyond a reversed timestamp", () => {
+    const log = lapsLog();
+    const run = start(log, "laps", LAPS);
+    for (const t of [1000, 3000, 5000, 7000]) log.capture("A", t);
+    const first = ev(run, log).run;
+    log.loss("A", 0, { unknown: true });
+    log.capture("A", 5000);
+    const result = ev(first, log);
+    assert.equal(result.run.verification, "invalid");
+    assert.match(result.run.fault.reasons[0].reason, /Out of Order/);
+    assert.deepEqual(result.run.crossingTicks, [tick(1000), tick(3000)]);
+    assert.equal(result.laps.length, 1);
+    assert.equal(resultNs(result.run), null);
+  });
+
+  it("ignores a loss range only when every capture is present", () => {
+    const log = lapsLog();
+    const run = start(log, "laps", LAPS);
+    log.capture("A", 1000);
+    log.loss("A", 3000, { count: 2, endMs: 5000 });
+    log.capture("A", 7000);
+    log.capture("A", 3000, { capture_seq: 2, end_seq: 2 });
+    assert.equal(ev(run, log).run.verification, "invalid");
+    log.capture("A", 5000, { capture_seq: 3, end_seq: 3 });
+    const result = ev(run, log).run;
+    assert.equal(result.verification, "verified");
+    assert.deepEqual(result.crossingTicks, [1000, 3000, 5000, 7000].map(tick));
+  });
+
   it("an unhealthy capture is an edge of unknown time", () => {
     const log = lapsLog();
     const run = start(log, "laps", LAPS);
@@ -435,6 +464,43 @@ describe("dependency intervals and holes", () => {
     r = ev(run2, q);
     assert.equal(r.run.verification, "invalid");
     assert.match(r.run.fault.reasons[0].reason, /Quarantined/);
+  });
+
+  it("withdraws a lap total until a skipped capture arrives or the run ends", () => {
+    const log = lapsLog();
+    const run = start(log, "laps", LAPS);
+    log.capture("A", 1000);
+    log.capture("A", 11000);
+    const first = ev(run, log).run;
+    log.skip("A");
+    log.capture("A", 31000);
+    log.checkpoint("A", 32000);
+    const pending = ev(first, log).run;
+    assert.equal(pending.verification, "pending");
+    assert.equal(resultNs(pending), null);
+    assert.equal(pending.recordedAt, first.recordedAt);
+    for (const ended of [stopRun(pending), endMasterSession(pending)]) {
+      const closed = ev(ended, log).run;
+      assert.equal(closed.verification, "invalid");
+      assert.deepEqual(closed.crossingTicks, [tick(1000), tick(11000)]);
+      assert.equal(resultNs(closed), null);
+      assert.match(closed.fault.reasons[0].reason, /Capture Loss/);
+    }
+    log.capture("A", 21000, { capture_seq: 3, end_seq: 3 });
+    const recovered = ev(pending, log).run;
+    assert.equal(recovered.verification, "verified");
+    assert.equal(resultNs(recovered), 30_000_000_000n);
+  });
+
+  it("a checkpoint alone can reveal a missing capture, including at sequence wrap", () => {
+    const log = lapsLog();
+    log.rows[0].capture_seq = 0xfffffffd;
+    const run = start(log, "laps", LAPS);
+    log.capture("A", 1000, { capture_seq: 0xfffffffe });
+    log.capture("A", 3000, { capture_seq: 0xffffffff });
+    log.checkpoint("A", 5000, { capture_seq: 0 });
+    assert.equal(ev(run, log).run.verification, "pending");
+    assert.equal(ev(stopRun(run), log).run.verification, "invalid");
   });
 
   it("rows from another master session are ignored", () => {

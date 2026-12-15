@@ -1,9 +1,10 @@
 /* PPS timeline: master ticks -> GPS seconds (exact rationals) from one master boot's qualified PPS
  * edges (one second per unit of n in a segment); segments are bridged (bridgeOf) or form islands.
- * Ticks outside PPS coverage extrapolate at the nearest measured frequency; no edges: 16 MHz. */
+ * Extrapolation needs a measured rate, otherwise the result uses nominal 16 MHz. */
 import { MASTER_TICKS_PER_S } from "./event-timing";
 
 const F_NOMINAL = MASTER_TICKS_PER_S;
+export const PPS_MIN_SPAN_S = 8n;
 const WINDOW_S = 64n; // edges used for an extrapolation frequency
 const BRIDGE_MAX_TICKS = 3600n * F_NOMINAL;
 const BRIDGE_PPM_DIV = 5000n; // 200 ppm, the firmware's gate between qualified PPS edges
@@ -62,27 +63,27 @@ const abs = (v) => (v < 0n ? -v : v);
 const exceeds = (r, t) => abs(r.n) * t.d > t.n * r.d;
 
 // { f: ticks/s over at most WINDOW_S s at one end of seg, mid: window middle in s from that edge
-// (<= 0 at the end, >= 0 at the start) }; null with fewer than two edges there.
-function endWindow(seg, atEnd) {
+// (<= 0 at the end, >= 0 at the start) }.
+function endWindow(seg, atEnd, minSpan = 1n) {
   const edges = seg.edges;
   if (atEnd) {
     const last = edges[edges.length - 1];
     let first = last;
     for (let i = edges.length - 2; i >= 0 && last.n - edges[i].n <= WINDOW_S; i--) first = edges[i];
-    if (first === last) return null;
+    if (last.n - first.n < minSpan) return null;
     return { f: q(last.tick - first.tick, last.n - first.n), mid: q(first.n - last.n, 2n) };
   }
   const first = edges[0];
   let last = first;
   for (let i = 1; i < edges.length && edges[i].n - first.n <= WINDOW_S; i++) last = edges[i];
-  if (last === first) return null;
+  if (last.n - first.n < minSpan) return null;
   return { f: q(last.tick - first.tick, last.n - first.n), mid: q(last.n - first.n, 2n) };
 }
 
 // Ticks/s at one end of segs[index]: its own end window, else the facing window of the nearest
-// segment in time that has one (the crystal runs on whatever the GPS does), else nominal.
+// segment in time that has one.
 function segmentFrequency(segs, index, atEnd) {
-  const own = endWindow(segs[index], atEnd);
+  const own = endWindow(segs[index], atEnd, PPS_MIN_SPAN_S);
   if (own) return own.f;
   const seg = segs[index];
   let best = null;
@@ -90,7 +91,7 @@ function segmentFrequency(segs, index, atEnd) {
   segs.forEach((other, j) => {
     if (j === index) return;
     const before = j < index;
-    const w = endWindow(other, before);
+    const w = endWindow(other, before, PPS_MIN_SPAN_S);
     if (!w) return;
     const gap = before ? seg.edges[0].tick - other.edges[other.edges.length - 1].tick : other.edges[0].tick - seg.edges[seg.edges.length - 1].tick;
     if (bestGap == null || gap < bestGap) {
@@ -98,7 +99,7 @@ function segmentFrequency(segs, index, atEnd) {
       bestGap = gap;
     }
   });
-  return best ?? q(F_NOMINAL);
+  return best;
 }
 
 // fL, fF at the gap ends (k s apart): each end window's frequency moved along the trend between
@@ -146,6 +147,7 @@ export function buildTimeline(edges) {
     else segs.push({ id: e.seg, edges: [e], base: null, island: 0, bridgeFreq: null });
   }
   let island = 0;
+  const nominalGaps = [];
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
     if (i === 0) {
@@ -167,15 +169,18 @@ export function buildTimeline(edges) {
     island += 1;
     seg.island = island;
     const mid = q(L.tick + F.tick, 2n);
-    const tMid = add(tL, div(sub(mid, q(L.tick)), segmentFrequency(segs, i - 1, true)));
-    const tF = add(tMid, div(sub(q(F.tick), mid), segmentFrequency(segs, i, false)));
+    const left = segmentFrequency(segs, i - 1, true);
+    const right = segmentFrequency(segs, i, false);
+    if (!left || !right) nominalGaps.push(island);
+    const tMid = add(tL, div(sub(mid, q(L.tick)), left ?? q(F_NOMINAL)));
+    const tF = add(tMid, div(sub(q(F.tick), mid), right ?? q(F_NOMINAL)));
     seg.base = sub(tF, q(F.n));
   }
   const flat = [];
   segs.forEach((seg, index) => {
     for (const e of seg.edges) flat.push({ tick: e.tick, t: add(seg.base, q(e.n)), seg: index, island: seg.island });
   });
-  return { segs, edges: flat };
+  return { segs, edges: flat, nominalGaps };
 }
 
 function lastAtOrBefore(edges, tick) {
@@ -213,10 +218,12 @@ export function timeAt(timeline, tickValue) {
   if (!edges.length) return { t: q(tick, F_NOMINAL), how: "nominal", extrapTicks: null, island: null };
   const i = lastAtOrBefore(edges, tick);
   if (i >= 0 && edges[i].tick === tick) return { t: edges[i].t, how: "interp", extrapTicks: null, island: edges[i].island };
-  const forward = (e) => ({ t: add(e.t, div(q(tick - e.tick), segmentFrequency(timeline.segs, e.seg, true))), how: "extrap", extrapTicks: tick - e.tick, island: e.island });
-  const backward = (e) => ({ t: sub(e.t, div(q(e.tick - tick), segmentFrequency(timeline.segs, e.seg, false))), how: "extrap", extrapTicks: e.tick - tick, island: e.island });
-  if (i < 0) return backward(edges[0]);
-  if (i === edges.length - 1) return forward(edges[i]);
+  const extrapolate = (e) => {
+    const f = segmentFrequency(timeline.segs, e.seg, tick > e.tick);
+    return { t: add(e.t, div(q(tick - e.tick), f ?? q(F_NOMINAL))), how: f ? "extrap" : "nominal", extrapTicks: abs(tick - e.tick), island: e.island };
+  };
+  if (i < 0) return extrapolate(edges[0]);
+  if (i === edges.length - 1) return extrapolate(edges[i]);
   const a = edges[i];
   const b = edges[i + 1];
   if (a.island === b.island) {
@@ -224,7 +231,7 @@ export function timeAt(timeline, tickValue) {
     const t = freq ? hermite(a, b, tick, freq) : add(a.t, div(mul(q(tick - a.tick), sub(b.t, a.t)), q(b.tick - a.tick)));
     return { t, how: a.seg === b.seg ? "interp" : "bridge", extrapTicks: null, island: a.island };
   }
-  return 2n * tick <= a.tick + b.tick ? forward(a) : backward(b);
+  return extrapolate(2n * tick <= a.tick + b.tick ? a : b);
 }
 
 function toPoint({ t, how, extrapTicks, island }) {
@@ -243,11 +250,18 @@ function asTimeline(source) {
 export function calibrationPoints(source, ticks) {
   const timeline = asTimeline(source);
   const points = {};
+  let first = Infinity, last = -Infinity;
   for (const tick of ticks || []) {
     if (tick == null) continue;
     const key = String(tick);
-    if (!points[key]) points[key] = toPoint(timeAt(timeline, key));
+    if (points[key]) continue;
+    const point = timeAt(timeline, key);
+    if (timeline.edges.length && point.how === "nominal") return calibrationPoints([], ticks);
+    points[key] = toPoint(point);
+    first = Math.min(first, point.island);
+    last = Math.max(last, point.island);
   }
+  if (timeline.nominalGaps.some((gap) => first < gap && gap <= last)) return calibrationPoints([], ticks);
   return points;
 }
 

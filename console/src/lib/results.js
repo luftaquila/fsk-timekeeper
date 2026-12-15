@@ -19,14 +19,14 @@ export function spanNs(run, a, b, source = null) {
   return durationNs(pointsFor(run, [a, b], source), a, b);
 }
 
-// The result: sprint F1 − S1; laps last − first crossing, void once a loss made it invalid.
+// The result: sprint F1 − S1; laps last − first crossing, only while verified.
 export function resultNs(run, source = null) {
   if (!run) return null;
   if (run.durationNs != null) return BigInt(run.durationNs);
   if (run.mode === "sprint") return run.startTick && run.finishTick ? spanNs(run, run.startTick, run.finishTick, source) : null;
   const c = run.crossingTicks || [];
-  if (run.verification === "invalid" || c.length < 2) return null;
-  return spanNs(run, c[0], c[c.length - 1], source);
+  if (run.verification === "invalid" || run.verification === "pending" || c.length < 2) return null;
+  return durationNs(pointsFor(run, c, source), c[0], c[c.length - 1]);
 }
 
 // The stored exact result (durationNs): the current result under the frozen calibration only.

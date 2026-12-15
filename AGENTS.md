@@ -86,15 +86,17 @@
 - USB E 메시지는 IndexedDB 기록을 마친 뒤 C 메시지로 확인
 - sprint에서 첫 start보다 앞선 finish는 경고 없이 무시
 - laps에서 회복 불가 유실(`engine.js`의 `invalid` 판정) 시 화면·History·Excel 모두 유실 이전 랩만 표시, 상태 Invalid, Total 빈칸
+  - 유실 구간의 끝을 모르는 동안(`pending` 판정)도 유실 이전 랩만 표시, 상태 Pending, Total 빈칸
 - 기록은 FSK 서비스(`luftaquila/formula-student-korea`의 `competition/modules/traffic`) 방식
-  - Stop은 수집 종료만. DNS/DNF 자동 판정 없음, 통과 없이 Start→Stop만 있으면 기록 미생성
+  - Stop은 수집 종료와 `pending`인 run의 마지막 평가만. DNS/DNF 자동 판정 없음, 통과 없이 Start→Stop만 있으면 기록 미생성
   - 저장 시점: sprint는 첫 도착 수신 시, laps는 첫 랩부터
   - DNS/DNF/DSQ는 운영자가 지정·해제, 측정값 보존. 경기별 시간 제한 없음
 - 기록은 run 하나(`runs` 스토어). 별도 결과 사본 없음. History는 `isRecord()`인 run 목록
-- History는 엔진의 최신 판정을 그대로 표시. `recordedAt` 이후 철회(예: 캡처 순서 오류)되면 기록은 남고 `verification`이 `invalid`로 바뀜
+- History는 엔진의 최신 판정을 그대로 표시. `recordedAt` 이후 철회되면 기록은 남고 `verification`이 `invalid`(예: 캡처 순서 오류) 또는 `pending`(예: laps의 `capture_seq` 누락)으로 바뀜
 - 보정 소스는 GPS PPS뿐
   - 온도 모델 없음, 이전 부팅 보정값 재사용 금지
   - PPS 없으면 nominal 16 MHz로 환산
+  - PPS 범위 밖 tick은 같은 `seg`에서 `PPS_MIN_SPAN_S` 이상 벌어진 PPS edge로 잰 주파수로만 외삽. 그런 주파수가 없으면 결과 전체를 nominal 16 MHz로 환산
   - fix 없이 잰 드리프트는 표시만, 보정 미사용
 - 보정값은 결과가 정해지는 평가(sprint `verified`, run 종료)에서 그때까지 받은 PPS로 런마다 한 번 동결. 이후 변경 금지
   - 다음 PPS 대기 금지

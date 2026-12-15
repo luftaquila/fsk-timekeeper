@@ -69,7 +69,7 @@ export const useDeviceStore = defineStore("device", () => {
   let wakeRequest = null;
   let wakeGeneration = 0;
   let provisionPending = null; // { cmd, fails, resolve, timer }: K or R awaiting A <cmd> / X <fail>
-  let ackChain = Promise.resolve();
+  let eventChain = Promise.resolve();
   let lastVerDrop = null;
   let identityKey = null;
   const repeats = new Map(); // unreadable line key -> count
@@ -200,6 +200,12 @@ export const useDeviceStore = defineStore("device", () => {
     }
   }
 
+  function inEventOrder(task) {
+    const result = eventChain.then(task);
+    eventChain = result.catch(() => {});
+    return result;
+  }
+
   function handleLine(raw) {
     if (clearingData.value) return Promise.resolve();
     return trackData(processLine(raw));
@@ -230,6 +236,7 @@ export const useDeviceStore = defineStore("device", () => {
         break;
       case "I":
         onIdentity(msg, String(raw).trim());
+        await inEventOrder(() => useTimingStore().onMasterVersion(msg));
         break;
       case "H":
         if (/^\d+$/.test(msg.nowTick || "")) heartbeat.value = { tick: BigInt(msg.nowTick), wallMs: now, uptimeMs: msg.uptimeMs, beaconSeq: msg.beaconSeq, nseen: msg.nseen };
@@ -242,11 +249,13 @@ export const useDeviceStore = defineStore("device", () => {
         break;
       case "T":
         if (msg.masterBootId == null) break;
-        clock.accept({ request_id: msg.requestId, master_tick: msg.masterTick, master_boot_id: msg.masterBootId });
-        setMasterBoot(msg.masterBootId);
+        await inEventOrder(() => {
+          setMasterBoot(msg.masterBootId);
+          clock.accept({ request_id: msg.requestId, master_tick: msg.masterTick, master_boot_id: msg.masterBootId });
+        });
         break;
       case "P":
-        await onPps(msg.pps, now, raw);
+        await inEventOrder(() => onPps(msg.pps, now, raw));
         break;
       case "A":
         if (msg.cmd === provisionPending?.cmd) resolveProvision("ok");
@@ -268,7 +277,6 @@ export const useDeviceStore = defineStore("device", () => {
     contract.value = contractOf(msg);
     const reason = Number.isInteger(msg.resetReason) ? resetNames(msg.resetReason).join(", ") : "unknown";
     if (!repeated) log({ kind: "boot", code: reason, text: raw, devid: msg.devid ?? null });
-    useTimingStore().onMasterVersion({ usbProto: msg.usbProto, radioProto: msg.radioProto });
   }
 
   async function onTelemetry(raw, now, line) {
@@ -290,7 +298,7 @@ export const useDeviceStore = defineStore("device", () => {
     const radioLog = radioLogChain = radioLogChain.then(() => logRadioHealth(t, now));
     if (t.node_id !== NODE_MASTER) return radioLog;
     if (t.provisioned === 1) unprovisioned.value = false;
-    if (t.master_boot_id != null) setMasterBoot(t.master_boot_id);
+    if (t.master_boot_id != null) await inEventOrder(() => setMasterBoot(t.master_boot_id));
     if (t.ver_drop != null) {
       if (lastVerDrop != null && t.ver_drop > lastVerDrop) verDrop.value = { count: t.ver_drop, at: now };
       lastVerDrop = t.ver_drop;
@@ -428,39 +436,34 @@ export const useDeviceStore = defineStore("device", () => {
     noteHead(p.hseq, now);
     if (p.stage === "crc") return noteUnreadable(`hseq:${p.hseq}`, p.raw, "event.crc");
     if (p.stage === "invalid" && p.masterBootId == null) return noteUnreadable(`hseq:${p.hseq}`, p.raw, "event.boot");
-    // Serialized: store (one transaction), then ack, then evaluate.
-    ackChain = ackChain
-      .then(async () => {
-        if (p.stage === "invalid") {
-          const { duplicate, marker } = await eventLog.ingestQuarantine({ raw: p.raw, reason: p.reason, node: p.node, hseq: p.hseq, masterBootId: p.masterBootId }, now);
-          syncDurability();
-          if (await transmitLine(formatAck(p))) stats.acks++;
-          if (duplicate) {
-            stats.duplicates++;
-            return;
+    try {
+      const { ack } = await inEventOrder(async () => {
+        const invalid = p.stage === "invalid";
+        const { duplicate, marker, rows } = invalid
+          ? await eventLog.ingestQuarantine({ raw: p.raw, reason: p.reason, node: p.node, hseq: p.hseq, masterBootId: p.masterBootId }, now)
+          : await eventLog.ingestLine({ rows: p.rows, masterBootId: p.masterBootId, hseq: p.hseq }, now);
+        syncDurability();
+        if (!invalid) {
+          for (const row of p.rows) {
+            if (row.radio_history) await logCheckpointHistory(row, now);
           }
+        }
+        if (duplicate) {
+          stats.duplicates++;
+        } else if (invalid) {
           stats.quarantined++;
           quarantine.value = { count: stats.quarantined, reason: p.reason, node: p.node, at: now };
           log({ kind: "console", code: "quarantine", text: `${p.reason}: ${p.raw}` });
           useTimingStore().onEventRows([marker]);
-          return;
+        } else {
+          useTimingStore().onEventRows(rows);
         }
-        const { duplicate, rows } = await eventLog.ingestLine({ rows: p.rows, masterBootId: p.masterBootId, hseq: p.hseq }, now);
-        syncDurability();
-        // Also for duplicates: an earlier attempt may have stopped between evidence and log write.
-        for (const row of p.rows) {
-          if (row.radio_history) await logCheckpointHistory(row, now);
-        }
-        // Only now may the master drop the line from its queue.
-        if (await transmitLine(formatAck(p))) stats.acks++;
-        if (duplicate) {
-          stats.duplicates++;
-          return;
-        }
-        useTimingStore().onEventRows(rows);
-      })
-      .catch((e) => notyf.error(`Event handling failed: ${e.message}`));
-    await ackChain;
+        return { ack: transmitLine(formatAck(p)) };
+      });
+      if (await ack) stats.acks++;
+    } catch (e) {
+      notyf.error(`Event handling failed: ${e.message}`);
+    }
   }
 
   function resolveProvision(result) {
@@ -668,7 +671,7 @@ export const useDeviceStore = defineStore("device", () => {
     await disconnect();
     while (pendingData.size) await Promise.allSettled([...pendingData]);
     await radioLogChain;
-    await ackChain;
+    await eventChain;
   }
 
   function discardRecords() {
@@ -757,6 +760,7 @@ export const useDeviceStore = defineStore("device", () => {
     enterBootloader,
     fakeTransport,
     handleLine,
+    inEventOrder,
     requestPersistence,
     loadLog,
     clearLog,
