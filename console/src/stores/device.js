@@ -247,13 +247,22 @@ export const useDeviceStore = defineStore("device", () => {
       case "E":
         await handleEventLine(msg.raw, now);
         break;
-      case "T":
+      case "T": {
         if (msg.masterBootId == null) break;
+        // The next D in the same USB read can replace telemetry before eventChain runs.
+        const reports = {};
+        for (const t of Object.values(telemetry)) {
+          if (t.node_id !== NODE_MASTER && t.master_boot_id === msg.masterBootId && t.sensor_boot_id != null &&
+              msg.rxIds.includes(t.rx_id) && timingHealth(t, { now }).ok) {
+            reports[t.node_id] = { rx_id: t.rx_id, sensor_boot_id: t.sensor_boot_id };
+          }
+        }
         await inEventOrder(() => {
           if (clock.accept({ request_id: msg.requestId, master_tick: msg.masterTick,
-            master_boot_id: msg.masterBootId, rx_ids: msg.rxIds })) setMasterBoot(msg.masterBootId);
+            master_boot_id: msg.masterBootId, reports })) setMasterBoot(msg.masterBootId);
         });
         break;
+      }
       case "P":
         await inEventOrder(() => onPps(msg.pps, now, raw));
         break;

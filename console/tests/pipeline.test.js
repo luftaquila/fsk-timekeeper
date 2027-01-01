@@ -102,6 +102,27 @@ async function startCaptures(mode = "sprint") {
 }
 
 describe("pipeline with the fake master", () => {
+  it.each(["healthy", "fault", "reboot", "expired", "fault at T"])("checks T and the following D in one USB batch: %s", async scenario => {
+    const { device, settings, timing } = await boot();
+    const { fake, a, b } = await mapSprint(device, settings);
+    try {
+      fake.setPeriodicCheckpoints(false);
+      const s = fake.sensors.get(a), send = fake.write;
+      fake.write = line => {
+        if (!line.startsWith("T ")) return send(line);
+        const diag = (id, sync, boot = s.boot) => device.handleLine(
+          `D ${a} OK 12 0 0 0 -69.00 8.00 22 312 4000 0 1 ${sync} 1 XTAL 500 0 0 0 0 0 0 0 0 ${boot} ${fake.masterBootId} 0 0 0 0 1 ${id} ${id === "00000000" ? 0 : 2000}`);
+        if (scenario === "fault at T") diag(s.rxId, 0);
+        device.handleLine(`${line.trim()} ${fake.nowTick()} ${fake.masterBootId} ${s.rxId} ${fake.sensors.get(b).rxId} 00000000 00000000 00000000`);
+        diag(scenario === "expired" ? "00000000" : "00000003", scenario === "fault" ? 0 : 1,
+          scenario === "reboot" ? String(BigInt(s.boot) + 1n) : s.boot);
+        return Promise.resolve(true);
+      };
+      assert.equal(await timing.start("sprint"), scenario === "healthy");
+      assert.equal(timing.armed, scenario === "healthy");
+    } finally { await device.disconnect(); }
+  });
+
   it("rejects a missed sensor at T even before an expiry D arrives, then accepts fresh reports", async () => {
     const { device, settings, timing } = await boot();
     const { fake, a } = await mapSprint(device, settings);

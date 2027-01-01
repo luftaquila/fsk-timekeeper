@@ -97,12 +97,13 @@ export function wirelessQuality({ mode, mappings, telemetry, masterFresh, connec
   for (const mapping of mappings) {
     const node = String(mapping.node_id);
     const report = telemetry?.[node];
-    if (clock && (report?.master_boot_id !== clock.master_boot_id ||
-        !clock.rx_ids?.includes(report?.rx_id) || matched.has(report?.rx_id))) {
+    const boundary = clock?.reports?.[node];
+    if (clock && (!boundary || report?.master_boot_id !== clock.master_boot_id ||
+        report.sensor_boot_id !== boundary.sensor_boot_id || matched.has(boundary.rx_id))) {
       reasons.push({ node_id: node, role: mapping.role, reason: "Sensor report does not match the Start boundary" });
     }
-    matched.add(report?.rx_id);
-    for (const reason of timingHealth(telemetry?.[node], { nodeId: node, now }).reasons) {
+    if (boundary) matched.add(boundary.rx_id);
+    for (const reason of timingHealth(report, { nodeId: node, now }).reasons) {
       reasons.push({ node_id: node, role: mapping.role, reason });
     }
   }

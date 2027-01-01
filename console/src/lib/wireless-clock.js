@@ -26,12 +26,12 @@ export function createWirelessClock({ send, timeoutMs = 5000 }) {
         }
       });
     },
-    accept({ request_id, master_tick, master_boot_id, rx_ids }) {
+    accept({ request_id, master_tick, master_boot_id, reports }) {
       const request = pending.get(request_id);
       if (!request) return false;
       pending.delete(request_id);
       clearTimeout(request.timer);
-      request.resolve({ master_tick, master_boot_id, rx_ids });
+      request.resolve({ master_tick, master_boot_id, reports });
       return true;
     },
     // Reject every outstanding request (disconnect, `X clock`).

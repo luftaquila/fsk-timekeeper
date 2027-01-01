@@ -8,10 +8,11 @@ test("clock requests require a fresh correlated response and reject replay", asy
   const first = clock.read();
   const second = clock.read();
   assert.match(commands[1].request_id, /^[0-9a-f]{32}$/);
-  const reply = { ...commands[1], master_tick: "18446744073709551615", master_boot_id: 42, rx_ids: ["00000001"] };
+  const reports = { A: { rx_id: "00000001", sensor_boot_id: "7" } };
+  const reply = { ...commands[1], master_tick: "18446744073709551615", master_boot_id: 42, reports };
   assert.equal(clock.accept({ ...reply, request_id: "unknown" }), false);
   assert.equal(clock.accept(reply), true);
-  assert.deepEqual(await second, { master_tick: reply.master_tick, master_boot_id: 42, rx_ids: ["00000001"] });
+  assert.deepEqual(await second, { master_tick: reply.master_tick, master_boot_id: 42, reports });
   assert.equal(clock.accept(reply), false);
   const closed = assert.rejects(first, /closed/);
   clock.close();
