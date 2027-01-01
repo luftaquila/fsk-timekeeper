@@ -111,6 +111,9 @@
 - 원시값(tick, 보정 정보(`freezeCalibration()` 결과), 정확한 ns) 저장. 반올림은 표시 시에만(half-up, 3자리), 반올림 안내문 없음
 - 링크 상태(OK/STALE/LOST) 임계값은 펌웨어 `LINK_OK_MS`·`LINK_STALE_MS`에만. 콘솔 `WIRELESS_STATUS_MAX_AGE_MS` 등은 별개
 - Timing 화면의 상태 표시와 콘솔 Start는 같은 판정(`qualityFor`) 사용
+- 매핑 센서의 정기 보고가 한 번이라도 누락되면 다음 정상 보고까지 신규 Start 차단
+- Start 시 D와 T의 `rx_id` 일치 필수
+  - 동일 `rx_id`의 D로 유효기간 연장 금지
 - 기록은 브라우저 내부 저장에만. JSON 내보내기는 전체 복구 백업, Excel은 화면 표시값
 - 펌웨어 업데이트는 콘솔 Web Serial로, 사용자가 고른 릴리스 ZIP만 사용
 

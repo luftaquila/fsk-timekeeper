@@ -171,7 +171,7 @@ void pu_emit_heartbeat(uint64_t now_tick, uint32_t uptime_ms, uint8_t beacon_seq
 int pu_emit_diag(const pu_diag_t *d)
 {
     const char *st = d->state == PU_STATE_OK ? "OK" : (d->state == PU_STATE_STALE ? "STALE" : "LOST");
-    char line[240];
+    char line[288];
     lb_t b; lb_init(&b, line, sizeof(line));
     lb_str(&b, "D ");
     lb_node(&b, d->node_id, d->is_master);
@@ -206,6 +206,8 @@ int pu_emit_diag(const pu_diag_t *d)
     lb_sp(&b); lb_u32(&b, RADIO_RECOVERY_REASON(d->recovery));
     lb_sp(&b); lb_u32(&b, RADIO_RECOVERY_RESULT(d->recovery));
     lb_sp(&b); lb_u32(&b, d->diag_valid ? 1u : 0u);
+    lb_sp(&b); lb_hex8(&b, d->rx_id);
+    lb_sp(&b); lb_u32(&b, d->rx_remaining_ms);
     lb_finish(&b);
     return write_periodic(line);
 }
@@ -229,13 +231,15 @@ void pu_emit_pps(uint64_t pps_tick, uint32_t utc_s, int32_t ppb, int pps_valid, 
     write_periodic(line);
 }
 
-void pu_emit_clock(const char *token, uint64_t tick, uint64_t master_boot_id)
+void pu_emit_clock(const char *token, uint64_t tick, uint64_t master_boot_id, const uint32_t ids[MAX_NODES])
 {
-    char line[80];
+    static_assert(CTL_LINE_MAX >= 2 + 32 + 2*21 + 9*MAX_NODES + 2, "T control line");
+    char line[CTL_LINE_MAX];
     lb_t b; lb_init(&b, line, sizeof(line));
     lb_str(&b, "T "); lb_str(&b, token);
     lb_sp(&b); lb_u64(&b, tick);
     lb_sp(&b); lb_u64(&b, master_boot_id);
+    for (unsigned i = 0; i < MAX_NODES; i++) { lb_sp(&b); lb_hex8(&b, ids[i]); }
     lb_finish(&b);
     write_control(line);
 }

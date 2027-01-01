@@ -8,8 +8,8 @@ const C_LINE = withCrc("E 17 0D2243B0 C 1234 7 3735928559 305419896 120 -91.50 9
 const L_LINE = withCrc("E 18 0D2243B0 L 1235 7 3735928559 305419896 120 -91.50 9.25 44 45 123456789030000000 123456789031000000");
 const K_LINE = withCrc("E 19 0D2243B0 K 1236 7 3735928559 305419896 120 -91.50 9.25 45 123456789040000000 1 2 3 4 5 6 3 1 2 2");
 const M_LINE = withCrc("E 20 0 L 0 0 3735928559 3735928559 0 0.00 0.00 0 0 123456789050000000 123456789050000000");
-const D_LINE = "D 0D2243B0 OK 12 3 0 4321 -91.50 9.25 22 315 3987 0 1 1 1 XTAL 800 0 0 0 0 5 0 0 4 305419896 3735928559 3 1 2 2 1";
-const D_MASTER = "D 0 OK 0 0 0 0 0.00 0.00 0 305 4123 2 1 1 1 XTAL 0 0 0 3 1 256 7 2 0 0 3735928559 0 0 0 0 1";
+const D_LINE = "D 0D2243B0 OK 12 3 0 4321 -91.50 9.25 22 315 3987 0 1 1 1 XTAL 800 0 0 0 0 5 0 0 4 305419896 3735928559 3 1 2 2 1 0000000F 1800";
+const D_MASTER = "D 0 OK 0 0 0 0 0.00 0.00 0 305 4123 2 1 1 1 XTAL 0 0 0 3 1 256 7 2 0 0 3735928559 0 0 0 0 1 00000000 0";
 
 describe("crc32", () => {
   it("is CRC-32/IEEE", () => {
@@ -19,11 +19,22 @@ describe("crc32", () => {
 });
 
 describe("parseLine", () => {
+  it("requires five bounded receipt IDs at T and rejects inconsistent D fields", () => {
+    const prefix = "T 0123456789abcdef0123456789abcdef 99 7 ";
+    const ids = "00000000 00000001 00000002 00000003 00000004";
+    for (const invalid of ["", ids.slice(0, -1), ids + " 00000000", ids.replace("03 ", "02 "), ids.replace("04", "GG")]) {
+      assert.equal(parseLine(prefix + invalid), null);
+    }
+    for (const invalid of ["00000000 1", "00000001 0", "00000001 -1", "00000001 4000", "01 1500"]) {
+      assert.equal(parseLine(D_LINE.replace("0000000F 1800", invalid)).telemetry, null);
+    }
+  });
+
   it("requires an explicit diagnostic validity flag", () => {
     const tokens = D_LINE.split(" ");
     const prefix = tokens.slice(0, 32).join(" ");
     for (const suffix of ["", " 2", " -1", " x", " 1 extra"]) assert.equal(parseLine(prefix + suffix).telemetry, null);
-    assert.equal(normalizeTelemetry(parseLine(prefix + " 0").telemetry).diag_valid, 0);
+    assert.equal(normalizeTelemetry(parseLine(prefix + " 0 00000000 0").telemetry).diag_valid, 0);
   });
   it("distinguishes radio clock and initialization faults from MCU HFXO", () => {
     assert.deepEqual(errorNames(0x3020), ["HFXO restart", "radio oscillator / PLL failure", "radio initialization failure"]);
@@ -35,9 +46,9 @@ describe("parseLine", () => {
       assert.deepEqual(parseLine(line), { type: "K", key: null });
     }
   });
-  it("parses I v7 and checks the contract", () => {
-    const i = parseLine("I FSK-WL 7 1.0.0 0123456789ABCDEF M 18 922900 7 250.00 16000 4 -9 0");
-    assert.deepEqual(i, { type: "I", product: "FSK-WL", usbProto: 7, fw: "1.0.0", devid: "0123456789ABCDEF", role: "M", radioProto: 18, freqKhz: 922900, sf: 7, bw: 250, ticksPerMs: 16000, resetReason: 4, powerDbm: -9, lbt: 0 });
+  it("parses I v8 and checks the contract", () => {
+    const i = parseLine("I FSK-WL 8 1.0.0 0123456789ABCDEF M 18 922900 7 250.00 16000 4 -9 0");
+    assert.deepEqual(i, { type: "I", product: "FSK-WL", usbProto: 8, fw: "1.0.0", devid: "0123456789ABCDEF", role: "M", radioProto: 18, freqKhz: 922900, sf: 7, bw: 250, ticksPerMs: 16000, resetReason: 4, powerDbm: -9, lbt: 0 });
     assert.deepEqual(radioOf(i), { freqKhz: 922900, powerDbm: -9, lbt: 0 });
     assert.deepEqual(contractOf(i), { ok: true, reason: null });
     assert.equal(contractOf({ ...i, usbProto: i.usbProto + 1 }).reason, CONTRACT_VERSION);
@@ -49,7 +60,7 @@ describe("parseLine", () => {
 
   it("parses H / T / A / X / P", () => {
     assert.deepEqual(parseLine("H 18446744073709551615 12345 200 3"), { type: "H", nowTick: "18446744073709551615", uptimeMs: 12345, beaconSeq: 200, nseen: 3 });
-    assert.deepEqual(parseLine("T 0123456789abcdef0123456789abcdef 99 7"), { type: "T", requestId: "0123456789abcdef0123456789abcdef", masterTick: "99", masterBootId: "7" });
+    assert.deepEqual(parseLine("T 0123456789abcdef0123456789abcdef 99 7 00000000 00000001 00000000 00000000 FFFFFFFF"), { type: "T", requestId: "0123456789abcdef0123456789abcdef", masterTick: "99", masterBootId: "7", rxIds: ["00000000","00000001","00000000","00000000","FFFFFFFF"] });
     assert.deepEqual(parseLine("A K OK\r"), { type: "A", cmd: "K" });
     assert.deepEqual(parseLine("X radio_reset 3"), { type: "X", reason: "radio_reset", args: ["3"], text: "X radio_reset 3" });
     const p = normalizePps(parseLine("P 123456789012345678 1727500000 12345 1 1 9 64 3 17").pps, 5000);
@@ -70,7 +81,7 @@ describe("parseLine", () => {
     assert.deepEqual(normalizeTelemetry(parseLine(D_LINE).telemetry).recovery, { count: 3, failures: 1, reason: 2, result: 2 });
   });
 
-  it("parses the 33-token D line", () => {
+  it("parses the 35-token D line", () => {
     const t = normalizeTelemetry(parseLine(D_LINE).telemetry, 1_000_000);
     assert.equal(t.node_id, "0D2243B0");
     assert.equal(t.link_state, "online");
@@ -93,7 +104,7 @@ describe("parseLine", () => {
     assert.equal(m.tx_drop, 2);
     assert.equal(m.sec_drop, 2);
     assert.equal(parseLine("D 0 OK 1 2 3").telemetry, null);
-    assert.equal(parseLine(D_LINE.replace(" OK ", " STALE ")).telemetry.link_state, "degraded");
+    assert.equal(parseLine(D_LINE.replace(" OK ", " STALE ").replace("0000000F 1800", "00000000 0")).telemetry.link_state, "degraded");
   });
 });
 
@@ -122,7 +133,7 @@ describe("parseEventLine", () => {
     for (const id of ["18446744073709551616", "-1", "1e3", 9007199254740992]) {
       assert.equal(bootIdText(id), null);
     }
-    assert.equal(parseLine("T token 1 18446744073709551616").masterBootId, null);
+    assert.equal(parseLine("T token 1 18446744073709551616"), null);
     assert.equal(parseEventLine(withCrc("E 1 0D2243B0 K 1 7 18446744073709551616 1 0 0.00 0.00 1 9")).reason, "master_boot_id");
     assert.equal(parseEventLine(withCrc("E 1 0D2243B0 K 1 7 1 18446744073709551616 0 0.00 0.00 1 9")).reason, "sensor_boot_id");
   });
@@ -141,7 +152,7 @@ describe("parseEventLine", () => {
       ],
     );
     assert.equal(p.rows[0].raw, C_LINE);
-    assert.equal(p.rows[0].usb_proto, 7);
+    assert.equal(p.rows[0].usb_proto, 8);
     assert.equal(rowKey(p.rows[1]), "3735928559:0D2243B0:305419896:capture:43:123456789028345678");
     assert.equal(formatAck(p), `C 17 3735928559 ${C_LINE.slice(-8)}`);
   });

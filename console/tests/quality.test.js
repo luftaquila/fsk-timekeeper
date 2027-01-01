@@ -14,6 +14,7 @@ function healthy(node, extra = {}) {
     skew_ppm: 12,
     provisioned: 1,
     diag_valid: 1,
+    rx_id: "00000001", rx_deadline: performance.now() + 2000, rx_remaining_ms: 2000,
     sync_valid: 1,
     skew_valid: 1,
     clock_source: "xtal",

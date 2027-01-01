@@ -15,7 +15,7 @@ afterEach(() => { diagnostics?.unmount(); age?.unmount(); vi.useRealTimers(); })
 function report(state, heardAt) {
   device.telemetry.A = {
     node_id: "A", link_state: state, received_at: Date.now(), last_seen_at: heardAt,
-    provisioned: 1, clock_source: "xtal", sync_valid: 1, skew_valid: 1, diag_valid: 1, sync_age_ms: 100, skew_ppm: 12,
+    provisioned: 1, clock_source: "xtal", sync_valid: 1, skew_valid: 1, diag_valid: 1, rx_id: "00000001", rx_deadline: performance.now() + 2000, rx_remaining_ms: 2000, sync_age_ms: 100, skew_ppm: 12,
   };
 }
 function render() {
@@ -72,7 +72,9 @@ describe("sensor link and report freshness", () => {
     expect(timing()).toMatch(/^OK/);
     expect(diagnostics.get(".error-chips").text()).toContain("Capture losses (total): 2");
     expect(diagnostics.get(".error-chips").text()).toContain("FIFO losses (total): 3");
-    await vi.advanceTimersByTimeAsync(7000); expect(timing()).toMatch(/^OK/);
+    await vi.advanceTimersByTimeAsync(1000); expect(timing()).toMatch(/^OK/);
+    await vi.advanceTimersByTimeAsync(1000); expect(timing()).toBe("UNKNOWN");
+    await vi.advanceTimersByTimeAsync(5000); expect(timing()).toBe("UNKNOWN");
     await vi.advanceTimersByTimeAsync(1000); expect(timing()).toBe("SYNC INVALID");
     await vi.advanceTimersByTimeAsync(5000); expect(timing()).toBe("UNKNOWN");
     report("online", Date.now()); await nextTick(); expect(timing()).toMatch(/^OK/);

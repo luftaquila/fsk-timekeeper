@@ -113,7 +113,7 @@ int main(void)
     events();
     diagnostics();
     pu_emit_pps(123456789012345678ull, 1727500000u, -1234, 1, 1, 9, 64, 3, 17);
-    pu_emit_clock("0123456789abcdef0123456789abcdef", 99, UINT64_MAX);
+    pu_emit_clock("0123456789abcdef0123456789abcdef", 99, UINT64_MAX, (uint32_t[]){1, 0, UINT32_MAX, 2, 3});
     pu_emit_ack("CP");
     pu_emit_err_count("radio_reset", 3);
     pu_emit_fault(0x00027F38u, 0x0002A001u, "hard", 0x00000400u);

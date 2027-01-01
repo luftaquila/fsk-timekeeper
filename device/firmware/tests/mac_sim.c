@@ -469,7 +469,7 @@ int usb_write(const char *s)
         strcpy(copy, s);
         unsigned count = 0;
         for (char *p = strtok(copy, " \n"); p && count < 40; p = strtok(NULL, " \n")) { fields[count++] = p; }
-        assert(count == 33);
+        assert(count == 35);
         uint32_t id = (uint32_t)strtoul(fields[1], NULL, 16);
         for (int i = 1; i < n_nodes; i++) if (nodes[i].sender_id == id) {
             timing_report[i].at_us = cur->now_us;
@@ -964,6 +964,7 @@ static void report_deadlines(void)
     assert(e->rx_id == last);
     run(32900000u, NULL);
     assert(!e->rx_id && e->diag_valid && reg_state(e, 32900) == PU_STATE_OK);
+    assert(strstr(last_d, " 1 00000000 0\n"));
     nodes[1].disabled = 0;
     run(33900000u, NULL);
     assert(e->rx_id > last); /* catch up on the next non-mandatory frame */

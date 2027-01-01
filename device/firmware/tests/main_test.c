@@ -268,8 +268,16 @@ int main(void)
     command(PU_CMD_STATUS);
     assert(!strstr(output, "P "));
     puts("PASS main_pps_status_does_not_repeat");
-    command(PU_CMD_CLOCK);
-    assert(strstr(output, "9007199254740993"));
+    for (unsigned i = 0; i < MAX_NODES; i++) {
+        g_mac.reg.e[i] = (reg_entry_t){ .used = 1, .rx_id = UINT32_MAX - i, .diag_valid = i != 2,
+                                         .report_deadline = capture_now64() + 1 };
+    }
+    g_mac.reg.e[0].report_deadline = capture_now64(); /* T before the next MAC sweep */
+    g_mac.reg.e[1].report_deadline--;
+    command(feed("T 0123456789abcdef0123456789abcdef\n"));
+    assert(strstr(output, "9007199254740993 00000000 00000000 00000000 FFFFFFFC FFFFFFFB\n"));
+    memset(&g_mac.reg, 0, sizeof(g_mac.reg));
+    puts("PASS T_boundary_rechecks_deadlines_and_current_diagnostics");
     xtal = 0; stops++;
     command(PU_CMD_CLOCK); assert(strstr(output, "X clock"));
     assert(mq_depth(&g_queue) == 1 && mq_head(&g_queue)->master_boot_id == boot);

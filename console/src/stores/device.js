@@ -250,8 +250,8 @@ export const useDeviceStore = defineStore("device", () => {
       case "T":
         if (msg.masterBootId == null) break;
         await inEventOrder(() => {
-          setMasterBoot(msg.masterBootId);
-          clock.accept({ request_id: msg.requestId, master_tick: msg.masterTick, master_boot_id: msg.masterBootId });
+          if (clock.accept({ request_id: msg.requestId, master_tick: msg.masterTick,
+            master_boot_id: msg.masterBootId, rx_ids: msg.rxIds })) setMasterBoot(msg.masterBootId);
         });
         break;
       case "P":
@@ -288,6 +288,13 @@ export const useDeviceStore = defineStore("device", () => {
       const previous = telemetry[t.node_id];
       const sameClockSession = t.sensor_boot_id != null && t.master_boot_id != null &&
         previous?.sensor_boot_id === t.sensor_boot_id && previous?.master_boot_id === t.master_boot_id;
+      // A repeated D cannot extend a deadline or restore a revoked rx_id.
+      const high = previous?.master_boot_id === t.master_boot_id ? previous.rx_high : null;
+      if (high && t.rx_id !== "00000000" && t.rx_id <= high) {
+        if (!sameClockSession || t.rx_id !== previous.rx_id) return;
+        t.rx_deadline = Math.min(previous.rx_deadline, t.rx_deadline);
+      }
+      t.rx_high = t.rx_id === "00000000" ? high : t.rx_id;
       // Sync convergence survives USB reconnects and reauthentication, not either board rebooting.
       t.sync_established = (sameClockSession && previous.sync_established === true) || timingHealth(t, { now }).ok;
     }

@@ -1,5 +1,4 @@
-// USB v7 contract on both sides: device/firmware/tests/usb_lines.txt holds firmware-formatted lines
-// with extreme values (`make test` checks them); the console parses the same file.
+// Parse the same USB lines checked by the firmware tests.
 import { describe, it } from "vitest";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -11,7 +10,7 @@ const LINES = readFileSync(resolve(__dirname, "../../device/firmware/tests/usb_l
 describe("firmware-formatted lines", () => {
   it("I: the contract accepts a master and names a sensor-role board", () => {
     const m = parseLine(LINES[0]);
-    assert.equal(m.usbProto, 7);
+    assert.equal(m.usbProto, 8);
     assert.deepEqual(radioOf(m), { freqKhz: 922900, powerDbm: 12, lbt: 1 });
     assert.deepEqual(radioOf(parseLine(LINES[1])), { freqKhz: 803000, powerDbm: -9, lbt: 0 });
     assert.equal(m.radioProto, 18);

@@ -74,6 +74,12 @@ static void emit_sensor(const reg_entry_t *e, uint32_t now_ms)
     d.reset_reason = e->diag.reset_reason;
     d.sensor_boot_id = e->sensor_boot;
     d.master_boot_id = sec_boot_id();
+    uint64_t tick = capture_now64();
+    d.rx_id = reg_receipt(e, tick);
+    if (d.rx_id) {
+        d.rx_remaining_ms = (uint32_t)((e->report_deadline - tick) / TPM);
+        if (!d.rx_remaining_ms) { d.rx_id = 0; }
+    }
     pu_emit_diag(&d);
 }
 

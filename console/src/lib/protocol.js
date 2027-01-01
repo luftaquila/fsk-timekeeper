@@ -1,4 +1,4 @@
-/* FSK-WL USB line protocol v7 (newline-delimited ASCII, one space between tokens).
+/* FSK-WL USB line protocol v8 (newline-delimited ASCII, one space between tokens).
  *
  * Master -> host:
  *   I FSK-WL <usb_proto> <fw> <devid16> <M|S> <radio_proto> <freq_khz> <sf> <bw> <ticks_per_ms> <reset_reason>
@@ -10,9 +10,10 @@
  *   D <node> <OK|STALE|LOST> <skew_ppm> <rx_miss> <beacon_gap> <last_seen_ms> <rssi> <snr> <lat_ms>
  *     <temp_c10> <batt_mv> <sec_drop> <provisioned> <sync_valid> <skew_valid> <XTAL|RC> <sync_age_ms>
  *     <capture_overflow> <fifo_drop> <queue_depth> <queue_overflow> <err_flags> <ver_drop> <tx_drop>
- *     <reset_reason> <sensor_boot_id> <master_boot_id> <recovery_count> <recovery_failures> <recovery_reason> <recovery_result> <diag_valid>
+ *     <reset_reason> <sensor_boot_id> <master_boot_id> <recovery_count> <recovery_failures>
+ *     <recovery_reason> <recovery_result> <diag_valid> <rx_id8hex> <rx_remaining_ms>
  *     D recovery fields are master-only; sensor D uses four zeroes (history is in E K).
- *   T <request_id> <tick> <master_boot_id>
+ *   T <request_id> <tick> <master_boot_id> <rx_id8hex x 5>
  *   P <pps_tick> <utc_s|0> <ppb> <pps_valid> <fix> <sats> <span_s> <seg> <n>
  *   J <node8hex> <WAIT|SYNC|READY> (admission status)
  *   K <64hex|NONE> (USB key readback)
@@ -30,7 +31,7 @@ import { MASTER_TICKS_PER_MS } from "./event-timing";
 
 export const NODE_MASTER = "0";
 export const RADIO_PROTO_VERSION = 18;
-export const USB_PROTO_VERSION = 7;
+export const USB_PROTO_VERSION = 8;
 
 // What the Ra-01SH is rated for (firmware config.h); the board stores what R sends.
 export const RADIO_FREQ_MIN_KHZ = 803000;
@@ -175,7 +176,11 @@ export function parseLine(line) {
     case "E":
       return { type: "E", raw: text };
     case "D": {
-      if (t.length !== 33 || !t.slice(28, 32).every((v) => /^\d+$/.test(v)) || !/^[01]$/.test(t[32])) return { type: "D", telemetry: null };
+      const remaining = uint(t[34], 3000);
+      if (t.length !== 35 || remaining == null || !/^[0-9A-F]{8}$/.test(t[33]) ||
+          (t[33] === "00000000") !== (remaining === 0) ||
+          (remaining && (t[1] === NODE_MASTER || t[32] !== "1" || t[2] !== "OK")) ||
+          !t.slice(28, 32).every((v) => /^\d+$/.test(v)) || !/^[01]$/.test(t[32])) return { type: "D", telemetry: null };
       const recovery = normalizeRadioRecovery({ count: num(t[28]), failures: num(t[29]), reason: num(t[30]), result: num(t[31]) });
       if (!recovery) return { type: "D", telemetry: null };
       return {
@@ -210,13 +215,20 @@ export function parseLine(line) {
           master_boot_id: bootIdText(t[27]),
           recovery,
           diag_valid: num(t[32]),
+          rx_id: t[33], rx_remaining_ms: remaining,
         },
       };
     }
     case "H":
       return { type: "H", nowTick: t[1], uptimeMs: num(t[2]), beaconSeq: num(t[3]), nseen: num(t[4]) };
-    case "T":
-      return { type: "T", requestId: t[1], masterTick: t[2], masterBootId: bootIdText(t[3]) };
+    case "T": {
+      const ids = t.slice(4);
+      const active = ids.filter(id => id !== "00000000");
+      if (ids.length !== 5 || !ids.every(id => /^[0-9A-F]{8}$/.test(id)) ||
+          new Set(active).size !== active.length || !/^[0-9a-fA-F]{32}$/.test(t[1]) ||
+          tickToText(t[2]) == null || bootIdText(t[3]) == null) return null;
+      return { type: "T", requestId: t[1], masterTick: t[2], masterBootId: bootIdText(t[3]), rxIds: ids };
+    }
     case "P":
       if (t.length !== 10) return { type: "P", pps: null };
       return {
@@ -390,6 +402,9 @@ export function normalizeTelemetry(t, now = Date.now()) {
     sec_drop: intOrNull(t.sec_drop),
     provisioned: bitOrNull(t.provisioned),
     diag_valid: bitOrNull(t.diag_valid),
+    rx_id: t.rx_id,
+    rx_remaining_ms: t.rx_remaining_ms,
+    rx_deadline: performance.now() + t.rx_remaining_ms,
     sync_valid: bitOrNull(t.sync_valid),
     skew_valid: bitOrNull(t.skew_valid),
     clock_source: ["xtal", "rc"].includes(t.clock_source) ? t.clock_source : null,

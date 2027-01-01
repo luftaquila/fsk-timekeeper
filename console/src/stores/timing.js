@@ -107,7 +107,7 @@ export const useTimingStore = defineStore("timing", () => {
     Object.assign(live, makeLive());
   }
 
-  function qualityFor(mode, now = Date.now()) {
+  function qualityFor(mode, now = Date.now(), clock = null) {
     const device = useDeviceStore();
     const settings = useSettingsStore();
     return wirelessQuality({
@@ -118,6 +118,7 @@ export const useTimingStore = defineStore("timing", () => {
       connected: device.connected,
       contract: device.contract,
       pipeline: device.pipelineHealth(now),
+      clock,
       now,
     });
   }
@@ -149,7 +150,7 @@ export const useTimingStore = defineStore("timing", () => {
       }
       const cursorBefore = eventLog.getLastSeq();
       const clock = await device.readClock();
-      q = qualityFor(mode);
+      q = qualityFor(mode, Date.now(), clock);
       if (!q.ok) {
         notyf.error(q.reasons[0].reason);
         return false;
