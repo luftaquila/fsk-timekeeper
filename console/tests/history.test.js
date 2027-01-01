@@ -199,7 +199,7 @@ describe("history rows and exports", () => {
     assert.match(jsonName, /\.json$/);
     const json = JSON.parse(await jsonBlob.text());
     assert.deepEqual(json.History, snapshot.History);
-    assert.equal(json.version, 2);
+    assert.equal(json.version, 3);
     assert.equal(json.recovery.runs.length, 4);
     assert.equal(json.recovery.runs.find(r => r.runId === "sprint").masterBootId, "18446744073709551615");
     await history.exportExcel();

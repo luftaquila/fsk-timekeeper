@@ -4,12 +4,15 @@ import * as runLog from "./runLog";
 import * as deviceLog from "./deviceLog";
 import { transaction, request, done } from "./idb";
 import { enqueue } from "./storageQueue";
-import { rowKey } from "./protocol";
+import { rowKey, parseEventLine } from "./protocol";
 import { resultNs, lapsNs, resultTicks, frozenDurationNs } from "./results";
 import { freezeCalibration } from "./calibration";
 import { RUN_SCHEMA, isRecord } from "./engine";
 
 export const MAX_BACKUP_BYTES = 64 * 1024 * 1024;
+const VERSION = 3;
+const PAGE = 2048;
+const MAX_ROWS = 500000;
 const stores = { runs: runLog.STORE_RUNS, events: eventLog.STORE_EVENTS,
   pps: eventLog.STORE_PPS, quarantine: eventLog.STORE_QUARANTINE, log: eventLog.STORE_LOG };
 const fail = message => { throw new Error(message); };
@@ -38,6 +41,19 @@ export async function checksum(value) {
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), n => n.toString(16).padStart(2, "0")).join("");
 }
 
+async function readStore(store) {
+  const rows = [];
+  let range = null;
+  for (;;) {
+    const page = await request(store.getAll(range, PAGE));
+    rows.push(...page);
+    if (page.length < PAGE) return rows;
+    const last = page.at(-1);
+    const key = Array.isArray(store.keyPath) ? store.keyPath.map(k => last[k]) : last[store.keyPath];
+    range = IDBKeyRange.lowerBound(key, true);
+  }
+}
+
 export function snapshot(memoryPps = []) {
   return enqueue(async () => {
     const db = eventLog.getDb();
@@ -45,20 +61,104 @@ export function snapshot(memoryPps = []) {
       pps: memoryPps, quarantine: await eventLog.listQuarantine(), log: await deviceLog.listEntries() });
     const tx = transaction(db, Object.values(stores));
     const finished = done(tx);
-    const arrays = await Promise.all(Object.values(stores).map(store => request(tx.objectStore(store).getAll())));
-    await finished;
+    const [arrays] = await Promise.all([
+      Promise.all(Object.values(stores).map(store => readStore(tx.objectStore(store)))),
+      finished,
+    ]);
     const data = Object.fromEntries(Object.keys(stores).map((key, i) => [key, arrays[i]]));
     data.runs = data.runs.filter(r => !r.deleted);
     return data;
   });
 }
 
+const ppsFields = ["master_boot_id", "tick", "seg", "n", "utc", "received_at"];
+
+function expand(name, value) {
+  if (!Array.isArray(value)) return value;
+  if (name === "pps" && value.length === ppsFields.length) {
+    return Object.fromEntries(ppsFields.map((key, i) => [key, value[i]]));
+  }
+  if (name === "events" && value.length === 4) {
+    const [seq, received_at, raw, usb_proto] = value;
+    if (uint(seq) && uint(received_at) && uint(usb_proto) && typeof raw === "string") {
+      const parsed = parseEventLine(raw);
+      if (parsed.stage === "valid" && parsed.kind === "K" && parsed.rows.length === 1) {
+        return { ...parsed.rows[0], seq, received_at, usb_proto };
+      }
+    }
+  }
+  fail("Invalid compact recovery row.");
+}
+
+// Compact only rows that decode exactly, including local metadata.
+function compact(name, row) {
+  if (name === "pps" && Object.keys(row).length === ppsFields.length &&
+      ppsFields.every(k => row[k] !== undefined)) return ppsFields.map(k => row[k]);
+  if (name !== "events" || row.kind !== "checkpoint" || typeof row.raw !== "string" ||
+      !uint(row.received_at) || !uint(row.usb_proto) || !uint(row.seq)) return row;
+  const tuple = [row.seq, row.received_at, row.raw, row.usb_proto];
+  const parsed = parseEventLine(row.raw);
+  if (parsed.stage !== "valid" || parsed.kind !== "K") return row;
+  const source = parsed.rows[0];
+  const restored = { ...source, seq: row.seq, received_at: row.received_at, usb_proto: row.usb_proto };
+  if (Object.keys(restored).length !== Object.keys(row).length) return row;
+  for (const key of Object.keys(restored)) {
+    if (key === "radio_history" ? canonical(restored[key]) !== canonical(row[key]) : restored[key] !== row[key]) return row;
+  }
+  return tuple;
+}
+
+function checkRows(name, rows) {
+  if (!Array.isArray(rows) || rows.length > MAX_ROWS) fail("Invalid " + name + " records.");
+}
+
+// The checksum covers ordered page hashes per store.
+async function pages(History, data, write) {
+  const manifest = {};
+  const names = ["History", ...Object.keys(stores)];
+  for (const [index, name] of names.entries()) {
+    const rows = name === "History" ? History : data[name];
+    checkRows(name, rows);
+    if (write) {
+      if (index === 1) write(',"recovery":{');
+      write((index === 1 ? "" : ",") + JSON.stringify(name) + ":[");
+    }
+    const hashes = [];
+    manifest[name] = hashes;
+    for (let start = 0; start < rows.length; start += PAGE) {
+      let page = rows.slice(start, start + PAGE);
+      if (write) page = page.map(row => compact(name, row));
+      validateTree(page);
+      if (write) {
+        const text = JSON.stringify(page, null, name === "History" ? 2 : 0);
+        write((start ? "," : "") + text.slice(1, -1));
+      }
+      hashes.push(await checksum(page));
+    }
+    if (write) write("]");
+  }
+  return checksum(manifest);
+}
+
+export async function packBlob(History, recovery) {
+  const header = { format: "fsk-timekeeper", version: VERSION, exportedAt: new Date().toISOString() };
+  const parts = [];
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  function write(text) {
+    const part = encoder.encode(text);
+    bytes += part.length;
+    if (bytes > MAX_BACKUP_BYTES) fail("JSON exceeds the 64 MiB limit. No records were removed.");
+    parts.push(part);
+  }
+  write(JSON.stringify(header).slice(0, -1));
+  const hash = await pages(History, recovery, write);
+  write('},"sha256":' + JSON.stringify(hash) + '}');
+  return new Blob(parts, { type: "application/json" });
+}
+
 export async function pack(History, recovery) {
-  const file = { format: "fsk-timekeeper", version: 2, exportedAt: new Date().toISOString(), History, recovery,
-    sha256: await checksum({ History, recovery }) };
-  const text = JSON.stringify(file, null, 2);
-  if (new TextEncoder().encode(text).length > MAX_BACKUP_BYTES) fail("JSON exceeds the 64 MB limit.");
-  return text;
+  return (await packBlob(History, recovery)).text();
 }
 
 function validateTree(v, depth = 0) {
@@ -95,7 +195,7 @@ function validateRun(r) {
 function validateEvidenceRefs(row) {
   if (row.evidenceSeqs == null) return;
   const refs = row.evidenceSeqs;
-  if (!Array.isArray(refs) || refs.length > 500000 || refs.some(n => !uint(n) || n === 0) ||
+  if (!Array.isArray(refs) || refs.length > MAX_ROWS || refs.some(n => !uint(n) || n === 0) ||
       new Set(refs).size !== refs.length) fail("Invalid evidence references.");
 }
 
@@ -111,14 +211,25 @@ function finalizeImported(row, edges, old, now) {
 }
 
 export async function unpack(text) {
-  if (typeof text !== "string" || new TextEncoder().encode(text).length > MAX_BACKUP_BYTES) fail("JSON exceeds the 64 MB limit.");
+  if (typeof text !== "string" || text.length > MAX_BACKUP_BYTES || new Blob([text]).size > MAX_BACKUP_BYTES) {
+    fail("JSON exceeds the 64 MiB limit.");
+  }
   let file;
   try { file = JSON.parse(text); } catch { fail("Invalid JSON file."); }
-  validateTree(file);
-  if (file?.format !== "fsk-timekeeper" || file.version !== 2 || !object(file.recovery) || !Array.isArray(file.History)) fail("Unsupported recovery JSON format.");
+  if (file?.format !== "fsk-timekeeper" || file.version !== VERSION || typeof file.exportedAt !== "string" || !object(file.recovery) ||
+      !Array.isArray(file.History) || Object.keys(file.recovery).length !== Object.keys(stores).length ||
+      Object.keys(file).some(k => !["format", "version", "exportedAt", "History", "recovery", "sha256"].includes(k))) {
+    fail("Unsupported recovery JSON format.");
+  }
   const data = file.recovery;
-  for (const name of Object.keys(stores)) if (!Array.isArray(data[name]) || data[name].length > 500000) fail(`Invalid ${name} records.`);
-  if (file.sha256 !== await checksum({ History: file.History, recovery: data })) fail("JSON integrity check failed.");
+  if (file.sha256 !== await pages(file.History, data)) fail("JSON integrity check failed.");
+  for (const name of ["events", "pps"]) {
+    const rows = data[name];
+    for (let start = 0; start < rows.length; start += PAGE) {
+      if (start) await new Promise(resolve => setTimeout(resolve, 0));
+      for (let i = start; i < Math.min(start + PAGE, rows.length); i++) rows[i] = expand(name, rows[i]);
+    }
+  }
   const ids = new Set();
   for (const r of data.runs) {
     validateRun(r);
@@ -159,7 +270,7 @@ export function merge(data) {
     const addedEvents = [], addedRuns = [];
     let added = 0, skipped = 0;
     try {
-      const values = await Promise.all(Object.values(stores).map(s => request(tx.objectStore(s).getAll())));
+      const values = await Promise.all(Object.values(stores).map(s => readStore(tx.objectStore(s))));
       const existing = Object.fromEntries(Object.keys(stores).map((k, i) => [k, values[i]]));
       const runsById = new Map(existing.runs.map(r => [r.runId, r]));
       const edges = [...new Map([...existing.pps, ...data.pps].map(e => [`${e.master_boot_id}:${e.tick}`, e])).values()];
@@ -171,17 +282,27 @@ export function merge(data) {
       }
       const eventIds = new Map(existing.events.map(r => [evidenceKey(r), r]));
       const remap = new Map();
-      for (const e of [...data.events].sort((a, b) => a.seq - b.seq)) {
-        const key = evidenceKey(e), old = eventIds.get(key);
-        if (old) {
-          // Reception time is local; immutable evidence must agree.
-          if (!equivalent({ ...old, received_at: 0 }, { ...e, received_at: 0 })) fail("Conflicting evidence. Nothing was imported.");
-          remap.set(e.seq, old.seq);
-        } else {
-          const row = { ...e }; delete row.seq;
-          row.seq = await request(tx.objectStore(stores.events).add(row));
-          remap.set(e.seq, row.seq); eventIds.set(key, row); addedEvents.push(row);
+      const ordered = [...data.events].sort((a, b) => a.seq - b.seq);
+      const eventStore = tx.objectStore(stores.events);
+      for (let start = 0; start < ordered.length; start += PAGE) {
+        const page = ordered.slice(start, start + PAGE);
+        const inserts = [];
+        for (const e of page) {
+          const key = evidenceKey(e), old = eventIds.get(key);
+          if (old) {
+            // Reception time is local.
+            if (!equivalent({ ...old, received_at: 0 }, { ...e, received_at: 0 })) fail("Conflicting evidence. Nothing was imported.");
+          } else {
+            const row = { ...e };
+            delete row.seq;
+            eventIds.set(key, row);
+            inserts.push(row);
+          }
         }
+        const keys = await Promise.all(inserts.map(row => request(eventStore.add(row))));
+        inserts.forEach((row, i) => { row.seq = keys[i]; });
+        addedEvents.push(...inserts);
+        for (const e of page) remap.set(e.seq, eventIds.get(evidenceKey(e)).seq);
       }
       const sourceSeqs = [...remap.keys()].sort((a, b) => a - b);
       // Seq ranges are source-local: keep membership and order, even of an earlier import's list.
@@ -195,6 +316,7 @@ export function merge(data) {
       for (const name of ["pps", "quarantine", "log"]) {
         const key = r => name === "pps" ? `${r.master_boot_id}:${r.tick}` : name === "quarantine" ? r.line : canonical(portable(r));
         const known = new Map(existing[name].map(r => [key(r), r]));
+        const inserts = [];
         for (const r of data[name]) {
           const old = known.get(key(r));
           if (old) {
@@ -207,7 +329,12 @@ export function merge(data) {
             row.evidenceSeqs = refs.evidenceSeqs;
             row.throughSeq = refs.throughSeq;
           }
-          await request(tx.objectStore(stores[name]).add(row)); known.set(key(r), r);
+          inserts.push(row);
+          known.set(key(r), r);
+        }
+        const store = tx.objectStore(stores[name]);
+        for (let start = 0; start < inserts.length; start += PAGE) {
+          await Promise.all(inserts.slice(start, start + PAGE).map(row => request(store.add(row))));
         }
       }
       for (const r of data.runs) {

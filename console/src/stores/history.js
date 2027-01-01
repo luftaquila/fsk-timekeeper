@@ -118,16 +118,20 @@ export const useHistoryStore = defineStore("history", () => {
     downloadBlob(blob, `fsk-timekeeper-${mode || "all"}-${timestampSlug()}.xlsx`);
   }
 
-  async function recoveryJson() {
+  async function recoveryBlob() {
     if (clearing.value) throw new Error("Wait for data deletion to finish before backing up.");
     await flush();
     await eventLog.flush();
     const recovery = await backup.snapshot(useDeviceStore().ppsEdges);
-    return backup.pack(exportData(null, recordsOf(recovery.runs)).History, recovery);
+    return backup.packBlob(exportData(null, recordsOf(recovery.runs)).History, recovery);
+  }
+
+  async function recoveryJson() {
+    return (await recoveryBlob()).text();
   }
 
   async function exportJson() {
-    const blob = new Blob([await recoveryJson()], { type: "application/json" });
+    const blob = await recoveryBlob();
     downloadBlob(blob, `fsk-timekeeper-all-${timestampSlug()}.json`);
   }
 
@@ -138,7 +142,7 @@ export const useHistoryStore = defineStore("history", () => {
     }
     importing.value = true;
     try {
-      if (file.size > backup.MAX_BACKUP_BYTES) throw new Error("JSON exceeds the 64 MB limit.");
+      if (file.size > backup.MAX_BACKUP_BYTES) throw new Error("JSON exceeds the 64 MiB limit.");
       const data = await backup.unpack(await file.text());
       await flush();
       const result = await backup.merge(data);

@@ -34,7 +34,8 @@ const { useHistoryStore } = await import("../src/stores/history.js");
 const runLog = await import("../src/lib/runLog.js");
 const backup = await import("../src/lib/backup.js");
 const { getAll, put } = await import("../src/lib/idb.js");
-const { RADIO_PROTO_VERSION, USB_PROTO_VERSION } = await import("../src/lib/protocol.js");
+const { RADIO_PROTO_VERSION, USB_PROTO_VERSION, parseEventLine } = await import("../src/lib/protocol.js");
+const { crc32Hex } = await import("../src/lib/crc32.js");
 const { RUN_SCHEMA, isRecord } = await import("../src/lib/engine.js");
 const { freezeCalibration } = await import("../src/lib/calibration.js");
 
@@ -511,6 +512,7 @@ it("retains data and releases the deletion lock when clearing fails", async () =
   assert.ok((await getAll(eventLog.getDb(), runLog.STORE_RUNS)).some((r) => r.runId === id));
 });
 
+
 it("protects recent, open, local and remapped evidence and all START checkpoints at pruning", async () => {
   await boot();
   const now = Date.now();
@@ -523,4 +525,36 @@ it("protects recent, open, local and remapped evidence and all START checkpoints
   assert.equal(await eventLog.pruneStore(now, 1), 2);
   const kept = await getAll(eventLog.getDb(), eventLog.STORE_EVENTS);
   assert.deepEqual(kept.map(r => r.seq), [1, 2, 3, 4, 5, 6, 8, 10, 11]);
+});
+
+it("restores multi-page CP and PPS, preserves extra fields and rolls back a late conflict", { timeout: 20000 }, async () => {
+  await boot();
+  const events = [], pps = [];
+  for (let i = 1; i <= 2050; ++i) {
+    const body = ["E", i, "01234567", "K", i, 7, "18446744073709551615", 101, 2100, -60, 7, 0, i*16000000,
+      0,0,0,0,0,0,0,0,0,0].join(" ");
+    const raw = body + " " + crc32Hex(body);
+    events.push({ ...parseEventLine(raw).rows[0], seq: i, received_at: i });
+    pps.push({ master_boot_id: "18446744073709551615", tick: String(i*16000000), n: i, seg: 1, utc: i, received_at: i });
+  }
+  events[1].extra = "retain"; events[2].rssi = -88; pps[2].extra = "retain";
+  const data = { runs: [], events, pps, quarantine: [], log: [] };
+  const text = await backup.pack([], data);
+  const file = JSON.parse(text);
+  assert.equal(file.recovery.events[0].length, 4);
+  assert.equal(file.recovery.pps[0].length, 6);
+  assert.equal(file.recovery.events[1].extra, "retain");
+  assert.equal(file.recovery.events[2].rssi, -88);
+  assert.equal(file.recovery.pps[2].extra, "retain");
+  const decoded = await backup.unpack(text);
+  assert.deepEqual(decoded, data);
+  file.recovery.events.at(-1)[1]++;
+  await assert.rejects(backup.unpack(JSON.stringify(file)), /integrity/);
+  await backup.merge(decoded);
+  const snapshot = await backup.snapshot();
+  assert.deepEqual(snapshot.events, events);
+  assert.equal(snapshot.pps.length, pps.length);
+  const conflict = [{ ...events[0], master_tick: "9" }, ...events.slice(1, -1), { ...events.at(-1), flags: 0 }];
+  await assert.rejects(backup.merge({ ...data, events: conflict }), /Conflicting evidence/);
+  assert.equal((await backup.snapshot()).events.length, events.length);
 });
