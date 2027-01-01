@@ -25,8 +25,7 @@ export const WIRELESS_STATUS_MAX_AGE_MS = 12000;
 export const WIRELESS_MAX_SKEW_PPM = 100;
 export const WIRELESS_SYNC_TTL_MS = 7000;
 
-// START refuses above this master queue fill (depth > 12 of 16), or while one E line repeats for
-// over HEAD_STUCK_MS.
+// START limits for master queue fill and repeated E lines.
 export const QUEUE_HEALTH_RATIO = 0.75;
 export const HEAD_STUCK_MS = 5000;
 // Repeats of one unreadable E line before the fatal alarm.

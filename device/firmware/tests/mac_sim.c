@@ -1553,7 +1553,7 @@ static void init_recovery(void)
     add_node(1, 0, 0, 0);
     add_node(0, 0x12345678u, 0, 0);
     assert(mq_push_timebase_end(&mq, nodes[0].boot_id, 1234));
-    mq_item_t queued = mq.item[mq.head];
+    mq_record_t queued = mq.item[mq.head];
     sq_push_edge(&nodes[1].s.q, 1, 5678, HEALTH_EVENT_REQUIRED, 0);
     for (int i = 0; i < n_nodes; i++) {
         cur = &nodes[i];

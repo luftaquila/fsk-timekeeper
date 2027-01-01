@@ -20,7 +20,7 @@ describe("current master queue status", () => {
     device.connected = true;
     device.telemetry = { 0: {
       node_id: "0", received_at: Date.now(), link_state: "online",
-      provisioned: 1, clock_source: "xtal", queue_depth: 16, queue_overflow: 751, diag_valid: 1,
+      provisioned: 1, clock_source: "xtal", queue_depth: MASTER_QUEUE_CAPACITY, queue_overflow: 751, diag_valid: 1,
       err_flags: ERROR_BITS.QUEUE_FULL | ERROR_BITS.USB_DROP,
     } };
     const wrapper = mount(NodeDiagnostics, { props: { nodeId: "0" }, global: { plugins: [pinia] } });

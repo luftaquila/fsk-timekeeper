@@ -1,5 +1,6 @@
 /* Every USB line type but J and the K reply, from the firmware's formatters with extreme values;
  * `make test` diffs it with usb_lines.txt, which the console's firmware-lines test parses. */
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -51,7 +52,11 @@ static void events(void)
     mq_push_uplink(&q, 0x0D2243B0u, 7u, &u, -60.0f, 7.5f);
 
     mq_push_timebase_end(&q, 11u, 5000u);
-    for (unsigned i = 0; i < mq_depth(&q); i++) { fputs(q.item[i].line, stdout); }
+    while (mq_depth(&q)) {
+        const mq_item_t *h = mq_head(&q);
+        fputs(h->line, stdout);
+        assert(mq_ack(&q, h->hseq, h->master_boot_id, h->crc));
+    }
 }
 
 static void diagnostics(void)

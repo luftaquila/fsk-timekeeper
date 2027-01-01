@@ -1,15 +1,15 @@
 /* Development fake of the FSK-WL master (USB line protocol v7), same interface as serial.js:
  *   records (captures, losses, checkpoints) reach the master queue one slot after they are made,
  *     up to 5 consecutive captures per E line
- *   queue of 16 lines; the head is re-sent every 100 ms until an exact `C <hseq> <boot> <crc>`
+ *   queue of 40 lines; the head is re-sent every 100 ms until an exact `C <hseq> <boot> <crc>`
  *   `H` every second, `D 0` every 5 s, a sensor `D` with every uplink and every 5 s
  *   a checkpoint per idle sensor every 5 s and one beacon after `CP`; one `P` per PPS edge (seg/n)
  * Scenario helpers inject the rest. */
 import { crc32Hex } from "../lib/crc32";
-import { USB_PROTO_VERSION, RADIO_PROTO_VERSION, bootIdText, isRadioConfig } from "../lib/protocol";
+import { MASTER_QUEUE_CAPACITY, USB_PROTO_VERSION, RADIO_PROTO_VERSION, bootIdText, isRadioConfig } from "../lib/protocol";
 
 const TICKS_PER_MS = 16000n;
-const QUEUE_LEN = 16;
+const QUEUE_LEN = MASTER_QUEUE_CAPACITY;
 const RETRY_MS = 100;
 const SLOT_POLL_MS = 20;
 const BEACON_MS = 1000;

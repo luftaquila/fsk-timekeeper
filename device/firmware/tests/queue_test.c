@@ -207,8 +207,8 @@ static void host_queue(void)
     u.u.edges.dt[0] = 16000000u;
     assert(mq_push_uplink(&q, 0x0D2243B0u, 305419896u, &u, -91.5f, 9.25f));
     const char *want = "E 1 0D2243B0 C 1234 7 3735928559 305419896 120 -91.50 9.25 42 2 123456789012345678 123456789028345678";
-    assert(!strncmp(q.item[0].line, want, strlen(want)));
-    line_crc_ok(q.item[0].line);
+    assert(!strncmp(mq_head(&q)->line, want, strlen(want)));
+    line_crc_ok(mq_head(&q)->line);
 
     u.kind = UL_KIND_LOSS;
     u.flags = EVENT_TIME_UNKNOWN;
@@ -216,17 +216,12 @@ static void host_queue(void)
     u.u.loss.end_tick = 0;
     u.tick = 0;
     assert(mq_push_uplink(&q, 0x7A1C9F02u, 7u, &u, 0.0f, 0.0f));
-    assert(!strncmp(q.item[1].line, "E 2 7A1C9F02 L 1234 64 3735928559 7 120 0.00 0.00 42 45 0 0 ", 60));
-    line_crc_ok(q.item[1].line);
 
     u.kind = UL_KIND_CHECKPOINT;
     u.flags = HEALTH_EVENT_REQUIRED;
     u.tick = 99;
     assert(mq_push_uplink(&q, 0x7A1C9F02u, 7u, &u, -60.0f, 7.0f));
-    assert(!strncmp(q.item[2].line, "E 3 7A1C9F02 K 1234 7 3735928559 7 120 -60.00 7.00 42 99 ", 57));
     assert(mq_push_timebase_end(&q, 11u, 5000u));
-    assert(!strncmp(q.item[3].line, "E 4 0 L 0 0 11 11 0 0.00 0.00 0 0 5000 5000 ", 44));
-    line_crc_ok(q.item[3].line);
 
     /* the head is re-sent unchanged every MASTER_USB_RETRY_MS until acked */
     usb_reset();
@@ -234,12 +229,20 @@ static void host_queue(void)
     mq_pump(&q, now_ms);
     mq_pump(&q, now_ms + 50u);
     mq_pump(&q, now_ms + MASTER_USB_RETRY_MS);
-    assert(usb_n == 2 && !strcmp(usb_out[0], usb_out[1]) && !strcmp(usb_out[0], q.item[0].line));
-    uint32_t crc = q.item[0].crc;
+    assert(usb_n == 2 && !strcmp(usb_out[0], usb_out[1]) && !strcmp(usb_out[0], mq_head(&q)->line));
+    uint32_t crc = mq_head(&q)->crc;
     assert(!mq_ack(&q, 1, 3735928559u, crc ^ 1u) && q.ack_mismatch == 1 && mq_depth(&q) == 4);
     assert(!mq_ack(&q, 1, 1u, crc) && q.ack_mismatch == 2);
     assert(mq_ack(&q, 1, 3735928559u, crc) && mq_depth(&q) == 3);
     assert(!mq_ack(&q, 1, 3735928559u, crc) && q.ack_mismatch == 2); /* repeat of a popped line */
+    assert(!strncmp(mq_head(&q)->line, "E 2 7A1C9F02 L 1234 64 3735928559 7 120 0.00 0.00 42 45 0 0 ", 60));
+    line_crc_ok(mq_head(&q)->line);
+    assert(mq_ack(&q, mq_head(&q)->hseq, mq_head(&q)->master_boot_id, mq_head(&q)->crc));
+    assert(!strncmp(mq_head(&q)->line, "E 3 7A1C9F02 K 1234 7 3735928559 7 120 -60.00 7.00 42 99 ", 57));
+    assert(mq_ack(&q, mq_head(&q)->hseq, mq_head(&q)->master_boot_id, mq_head(&q)->crc));
+    assert(!strncmp(mq_head(&q)->line, "E 4 0 L 0 0 11 11 0 0.00 0.00 0 0 5000 5000 ", 44));
+    line_crc_ok(mq_head(&q)->line);
+    assert(mq_ack(&q, mq_head(&q)->hseq, mq_head(&q)->master_boot_id, mq_head(&q)->crc));
     /* full: refused and counted, nothing overwritten */
     while (!mq_full(&q)) { assert(mq_push_timebase_end(&q, 1u, 1u)); }
     assert(!mq_push_timebase_end(&q, 1u, 1u) && q.overflow == 1);
@@ -334,7 +337,7 @@ static void console_lifecycle(void)
         mq_pump(&q, now_ms);
     }
     assert(usb_n == 0 && pu_tx_drop() == tx_drop && el_count(EL_USB_DROP) == drops);
-    assert(mq_depth(&q) == 1 && !q.item[q.head].emitted);
+    assert(mq_depth(&q) == 1 && !mq_head(&q)->emitted);
 
     console_open = 1;
     console_epoch++;
@@ -349,7 +352,7 @@ static void console_lifecycle(void)
     usb_reset();
     mq_pump(&q, now_ms);
     assert(usb_n == 1 && mq_depth(&q) == 1);
-    assert(!strcmp(usb_out[0], q.item[q.head].line));
+    assert(!strcmp(usb_out[0], mq_head(&q)->line));
 
     /* Close/reopen between service calls drops the old fragment and reply, not unacked events. */
     usb_ok = 0;
@@ -365,8 +368,8 @@ static void console_lifecycle(void)
     pu_emit_ack("ID");
     assert(usb_n == 1 && !strcmp(usb_out[0], "A ID OK\n"));
     mq_pump(&q, now_ms + MASTER_USB_RETRY_MS);
-    assert(usb_n == 2 && !strcmp(usb_out[1], q.item[q.head].line));
-    const mq_item_t *h = &q.item[q.head];
+    assert(usb_n == 2 && !strcmp(usb_out[1], mq_head(&q)->line));
+    const mq_item_t *h = mq_head(&q);
     assert(mq_ack(&q, h->hseq, h->master_boot_id, h->crc) && mq_depth(&q) == 0);
     puts("PASS console_lifecycle");
 }

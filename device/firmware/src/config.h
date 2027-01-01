@@ -107,7 +107,7 @@
 /* The sensor keeps a record until the beacon's cumulative ACK (a full FIFO folds new captures
  * into one loss range); the master keeps one until the host acks its line. */
 #define SENSOR_FIFO_LEN        256u
-#define MASTER_EVENT_QUEUE_LEN 16u
+#define MASTER_EVENT_QUEUE_LEN 40u
 #define MASTER_USB_RETRY_MS    100u
 
 /* Radio reset after this many consecutive SPI no-responses or failed CADs, or a sensor's

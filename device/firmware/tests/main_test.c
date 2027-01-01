@@ -244,7 +244,7 @@ static void queue_pressure_report(void)
     assert_queue_report(MASTER_EVENT_QUEUE_LEN, 751, other_flags);
     unsigned acknowledged = 0;
     while (mq_depth(&g_queue)) {
-        const mq_item_t *head = &g_queue.item[g_queue.head];
+        const mq_item_t *head = mq_head(&g_queue);
         assert(mq_ack(&g_queue, head->hseq, head->master_boot_id, head->crc));
         acknowledged++;
         assert_queue_report(MASTER_EVENT_QUEUE_LEN - acknowledged, 751, other_flags);
@@ -272,7 +272,7 @@ int main(void)
     assert(strstr(output, "9007199254740993"));
     xtal = 0; stops++;
     command(PU_CMD_CLOCK); assert(strstr(output, "X clock"));
-    assert(mq_depth(&g_queue) == 1 && g_queue.item[0].master_boot_id == boot);
+    assert(mq_depth(&g_queue) == 1 && mq_head(&g_queue)->master_boot_id == boot);
     command(PU_CMD_CHECKPOINT); assert(checkpoints == 0 && strstr(output, "X clock"));
     command(PU_CMD_STATUS); assert(strstr(output, "D 0 LOST") && !strstr(output, "P "));
     assert(mq_depth(&g_queue) == 1);
@@ -282,7 +282,7 @@ int main(void)
     boot_ready = ready = 1;
     command(PU_CMD_CLOCK); assert(strstr(output, "9007199254740994"));
     command(PU_CMD_CHECKPOINT); assert(checkpoints == 1);
-    const mq_item_t *old = &g_queue.item[g_queue.head];
+    const mq_item_t *old = mq_head(&g_queue);
     assert(mq_ack(&g_queue, old->hseq, old->master_boot_id, old->crc));
     assert(capture_inits == 0); /* clock-session recovery never resets TIMER1 */
     radio_fault = 1;

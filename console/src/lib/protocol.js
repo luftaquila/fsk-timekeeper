@@ -49,7 +49,7 @@ export const FLAG_HEALTHY = FLAG_SYNC | FLAG_SKEW | FLAG_XTAL;
 const FLAGS_KNOWN = FLAG_HEALTHY | FLAG_INTERPOLATED | FLAG_TIME_UNKNOWN;
 
 export const EDGES_PER_LINE_MAX = 5;
-export const MASTER_QUEUE_CAPACITY = 16;
+export const MASTER_QUEUE_CAPACITY = 40;
 
 // Reset-reason byte of the I line and of sensor diagnostics.
 export const RESET_BITS = Object.freeze({ PIN: 0x01, DOG: 0x02, SREQ: 0x04, LOCKUP: 0x08, OFF: 0x10, VBUS: 0x20, FAULT: 0x40, OTHER: 0x80 });
