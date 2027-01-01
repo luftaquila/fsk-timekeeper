@@ -11,11 +11,13 @@ typedef struct {
     int      used;
     uint32_t id;           /* 32-bit sender id */
     int      have_boot;    /* sensor_boot / ack_seq describe the current sensor boot */
-    uint64_t sensor_boot;  /* boot_id from the uplink header */
+    uint64_t sensor_boot;  /* boot_id pinned at admission */
     uint32_t link_id;
     uint8_t data_key[32];
     int have_ack;
     uint16_t ack_seq;      /* last ev_seq taken in order */
+    uint64_t report_deadline; /* next mandatory slot end, master ticks */
+    uint32_t rx_id;           /* last in-slot authenticated reception, 0 if expired */
     uint32_t heard_ms;     /* last authenticated uplink */
     int      last_state;   /* PU_STATE_* last reported, -1 = none */
     sec_rx_counter_t rx;       /* replay window for this sensor */
@@ -32,6 +34,11 @@ typedef struct {
 } registry_t;
 
 void reg_init(registry_t *r);
+
+static inline uint32_t reg_receipt(const reg_entry_t *e, uint64_t tick)
+{
+    return e->used && e->diag_valid && tick < e->report_deadline ? e->rx_id : 0;
+}
 
 /* PU_STATE_* from the time since the last uplink. */
 int reg_state(const reg_entry_t *e, uint32_t now_ms);

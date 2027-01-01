@@ -49,10 +49,10 @@ typedef struct {
     struct {
         uint64_t l_rx, l_tx;
         uint32_t link;
-        uint8_t seq, entry, pending, valid, report_after;
+        uint8_t seq, entry, slot, pending, valid;
     } roundtrip; /* at most one DATA TxDone per frame; consumed by the next beacon */
-    uint8_t sync_report_pending; /* publish a newly accepted anchor on the next DATA uplink */
-    uint64_t sync_refresh_rx; /* beacon RxDone of the latest non-report two-way exchange */
+    uint8_t  report_pending;
+    uint8_t  health_sent;
     uint8_t  tx_slots;       /* bit j: our slot j is ahead; cleared once reached, sent or not */
     int      entry;          /* own entry in the slot table, -1 = not registered */
     uint8_t  cp_pending, cp_answered;

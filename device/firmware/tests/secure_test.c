@@ -29,34 +29,38 @@ static void packets(void)
     uplink_pl_t u = {.kind = UL_KIND_EDGES, .master_boot_id = UINT64_MAX, .tick = UINT64_C(0xffffffffffff)};
     u.u.edges.count = 1;
     uint8_t wire[WIRE_MAX], second[WIRE_MAX];
-    int n = sec_seal_key(KEY, wire, sizeof wire, PKT_TYPE_UPLINK, 0x123443b0u, &u, sizeof u);
+    int n = sec_seal_uplink(KEY, wire, sizeof wire, 0x123443b0u, 2, &u, sizeof u, WIRE_UPLINK);
     assert(n == WIRE_UPLINK);
     uplink_pl_t out;
     sec_meta_t meta;
-    assert(sec_unseal_key(KEY, wire, n, &meta, &out, sizeof out) == 0);
+    assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, sizeof out, 0x123443b0u, entropy, u.master_boot_id) == 0);
+    assert(wire[4] == 2 && sec_wire_counter(wire) == 1);
+    assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, sizeof out, 0x923443b0u, entropy, u.master_boot_id) < 0);
+    assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, sizeof out, 0x123443b0u, entropy ^ (1ull<<63), u.master_boot_id) < 0);
+    assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, sizeof out, 0x123443b0u, entropy, u.master_boot_id ^ (1ull<<63)) < 0);
     assert(meta.boot_id == entropy && meta.node_id == 0x123443b0u && meta.ctr == 1);
     assert(!memcmp(&u, &out, sizeof u));
-    assert(sec_seal_key(KEY, second, sizeof second, PKT_TYPE_UPLINK, meta.node_id, &u, sizeof u) == n);
+    assert(sec_seal_uplink(KEY, second, sizeof second, meta.node_id, 2, &u, sizeof u, WIRE_UPLINK) == n);
     assert(memcmp(wire, second, (size_t)n));
     for (int i = 0; i < n; i++) {
         sec_meta_t saved_meta = meta;
         uplink_pl_t saved_out = out;
         wire[i] ^= 1;
-        assert(sec_unseal_key(KEY, wire, n, &meta, &out, sizeof out) != 0);
+        assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, sizeof out, 0x123443b0u, entropy, u.master_boot_id) != 0);
         assert(saved_meta.type == meta.type && saved_meta.node_id == meta.node_id &&
                saved_meta.boot_id == meta.boot_id && saved_meta.ctr == meta.ctr);
         assert(!memcmp(&saved_out, &out, sizeof(out)));
         wire[i] ^= 1;
     }
-    assert(sec_unseal_key(KEY, wire, n - 1, &meta, &out, sizeof out) != 0);
-    assert(sec_unseal_key(KEY, wire, n + 1, &meta, &out, sizeof out) != 0);
+    assert(sec_unseal_uplink(KEY, wire, n - 1, &meta, &out, sizeof out, 0x123443b0u, entropy, u.master_boot_id) != 0);
+    assert(sec_unseal_uplink(KEY, wire, n + 1, &meta, &out, sizeof out, 0x123443b0u, entropy, u.master_boot_id) != 0);
     uint32_t ctr = g_tx_ctr;
-    assert(sec_seal_key(KEY, second, 1, PKT_TYPE_UPLINK, 1, &u, sizeof u) == -1);
-    assert(sec_seal_key(KEY, second, sizeof second, PKT_TYPE_UPLINK, 1, &u, -1) == -1);
-    assert(sec_seal_key(KEY, second, sizeof second, PKT_TYPE_UPLINK, 1, &u, INT_MAX) == -1);
+    assert(sec_seal_uplink(KEY, second, 1, 1, 2, &u, sizeof u, WIRE_UPLINK) == -1);
+    assert(sec_seal_uplink(KEY, second, sizeof second, 1, 2, &u, -1, WIRE_UPLINK) == -1);
+    assert(sec_seal_uplink(KEY, second, sizeof second, 1, 2, &u, INT_MAX, WIRE_UPLINK) == -1);
     assert(g_tx_ctr == ctr);
-    assert(sec_unseal_key(KEY, wire, n, &meta, &out, -1) == -1);
-    assert(sec_unseal_key(KEY, wire, n, &meta, &out, INT_MAX) == -1);
+    assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, -1, 0x123443b0u, entropy, u.master_boot_id) == -1);
+    assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, INT_MAX, 0x123443b0u, entropy, u.master_boot_id) == -1);
     beacon_pl_t b = {0}, bout;
     n = sec_seal(wire, sizeof wire, PKT_TYPE_BEACON, 0, &b, sizeof b);
     assert(n == WIRE_BEACON && sec_unseal(wire, n, &meta, &bout, sizeof bout) == 0);
@@ -113,7 +117,7 @@ static void connection_keys(void)
     sec_init();
     uint8_t ns[16] = {1}, nm[16] = {2}; sec_link_keys_t k, changed;
     assert(sec_link_keys(&k, 123, 456, 789, ns, nm, 1));
-    static const uint8_t expected[32] = {0x94, 0x45, 0x2b, 0x82, 0x00, 0xc0, 0xa5, 0xe4, 0x37, 0x88, 0x27, 0x63, 0x26, 0xbd, 0x04, 0x79, 0xf7, 0x1b, 0xd0, 0x07, 0xb0, 0x6b, 0x58, 0x7b, 0xfc, 0xf2, 0xa7, 0xce, 0x9c, 0x4b, 0xec, 0x88};
+    static const uint8_t expected[32] = {0xd2, 0xc1, 0xdb, 0xed, 0xce, 0xda, 0xea, 0x6f, 0x3d, 0x3a, 0xf0, 0x74, 0xdb, 0xe8, 0xdf, 0x97, 0xa9, 0x38, 0xf8, 0x3c, 0x3d, 0x66, 0xf6, 0x05, 0xc8, 0x40, 0x49, 0x47, 0xcb, 0x1f, 0x09, 0xb0};
     assert(!memcmp(k.data, expected, 32)); /* independent Python hashlib vector */
     assert(memcmp(k.data, k.confirm, 32));
     for (unsigned field = 0; field < 6; field++) {
@@ -131,11 +135,11 @@ static void connection_keys(void)
         assert(memcmp(&changed, &k, sizeof(k)));
     }
     uint8_t wire[WIRE_MAX]; uplink_pl_t p = {0}, out; sec_meta_t m;
-    int n = sec_seal_key(k.data, wire, sizeof(wire), PKT_TYPE_UPLINK, 456, &p, sizeof(p));
+    int n = sec_seal_uplink(k.data, wire, sizeof(wire), 456, 2, &p, sizeof(p), WIRE_UPLINK);
     assert(n == WIRE_UPLINK);
-    assert(sec_unseal_key(k.data, wire, n, &m, &out, sizeof(out)) == 0);
-    assert(sec_unseal_key(k.confirm, wire, n, &m, &out, sizeof(out)) != 0);
-    assert(sec_unseal_key(changed.data, wire, n, &m, &out, sizeof(out)) != 0);
+    assert(sec_unseal_uplink(k.data, wire, n, &m, &out, sizeof(out), 456, g_boot_id, p.master_boot_id) == 0);
+    assert(sec_unseal_uplink(k.confirm, wire, n, &m, &out, sizeof(out), 456, g_boot_id, p.master_boot_id) != 0);
+    assert(sec_unseal_uplink(changed.data, wire, n, &m, &out, sizeof(out), 456, g_boot_id, p.master_boot_id) != 0);
     assert(sec_unseal(wire, n, &m, &out, sizeof(out)) != 0);
     assert(sec_seal(wire, sizeof(wire), PKT_TYPE_UPLINK, 456, &p, sizeof(p)) == -5);
     assert(sec_seal_key(k.data, wire, sizeof(wire), 15, 456, &p, sizeof(p)) < 0);
@@ -163,7 +167,7 @@ static void compact_payload_validation(void)
     a.schedule[0] = SLOT_ROLE_REQUEST;
     /* A valid tag must not skip packed-field checks (fresh counter, like a faulty fleet peer). */
     assert(protocol_encode(plain, sizeof(plain), PKT_TYPE_BEACON, &a, sizeof(a)) == PL_ADMISSION);
-    plain[PL_BEACON] |= 31u; /* reserved slot code */
+    plain[PL_ADMISSION - 5] |= 31u; /* reserved slot code */
     wire[9] = 2;
     control_key(key, PKT_TYPE_BEACON, g_boot_id);
     build_nonce(nonce, PKT_TYPE_BEACON, 0, g_boot_id, 2);
@@ -185,15 +189,15 @@ static void authenticated_padding(void)
 {
     sec_init();
     uplink_pl_t u = {.kind = UL_KIND_SYNC, .beacon_ctr = 0xffffff}, out;
-    uint8_t wire[WIRE_MAX], plain[WIRE_UPLINK_ADMISSION - SEC_HDR_UL - SEC_MAC_LEN], nonce[24];
+    uint8_t wire[WIRE_MAX], plain[WIRE_UPLINK_ADMISSION - SEC_HDR_DATA - SEC_MAC_LEN], nonce[24];
     sec_meta_t meta;
-    int n = sec_seal_uplink(KEY, wire, sizeof(wire), 123, &u, sizeof(u), WIRE_ADMISSION);
-    assert(n == WIRE_ADMISSION && sec_unseal_key(KEY, wire, n, &meta, &out, sizeof(out)) == 0);
+    int n = sec_seal_uplink(KEY, wire, sizeof(wire), 123, 2, &u, sizeof(u), WIRE_ADMISSION);
+    assert(n == WIRE_ADMISSION && sec_unseal_uplink(KEY, wire, n, &meta, &out, sizeof(out), 123, g_boot_id, u.master_boot_id) == 0);
     assert(!memcmp(&u, &out, sizeof(u)));
     uplink_pl_t saved = out;
     for (int i = 0; i < n; i++) {
         wire[i] ^= 1;
-        assert(sec_unseal_key(KEY, wire, n, &meta, &out, sizeof(out)) < 0);
+        assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, sizeof(out), 123, g_boot_id, u.master_boot_id) < 0);
         assert(!memcmp(&out, &saved, sizeof(out)) && meta.ctr == 1);
         wire[i] ^= 1;
     }
@@ -201,13 +205,15 @@ static void authenticated_padding(void)
     memset(plain + PL_UPLINK, 0, sizeof(plain) - PL_UPLINK);
     plain[PL_UPLINK] = 1; /* valid tag, noncanonical padding must still fail */
     build_nonce(nonce, PKT_TYPE_UPLINK, 123, g_boot_id, 1);
-    crypto_aead_lock(wire + SEC_HDR_UL, wire + n - SEC_MAC_LEN, KEY, nonce,
-                     wire, SEC_HDR_UL, plain, sizeof(plain));
-    assert(sec_unseal_key(KEY, wire, n, &meta, &out, sizeof(out)) == -1);
+    uint8_t ad[DATA_AD_SIZE];
+    data_ad(ad, wire, 123, g_boot_id, u.master_boot_id);
+    crypto_aead_lock(wire + SEC_HDR_DATA, wire + n - SEC_MAC_LEN, KEY, nonce,
+                     ad, sizeof(ad), plain, sizeof(plain));
+    assert(sec_unseal_uplink(KEY, wire, n, &meta, &out, sizeof(out), 123, g_boot_id, u.master_boot_id) == -1);
     assert(!memcmp(&out, &saved, sizeof(out)) && meta.ctr == 1);
     uint32_t ctr = g_tx_ctr;
-    assert(sec_seal_uplink(KEY, wire, sizeof(wire), 123, &u, sizeof(u), WIRE_ADMISSION - 1) == -1);
-    assert(sec_seal_uplink(KEY, wire, WIRE_ADMISSION - 1, 123, &u, sizeof(u), WIRE_ADMISSION) == -1);
+    assert(sec_seal_uplink(KEY, wire, sizeof(wire), 123, 2, &u, sizeof(u), WIRE_ADMISSION - 1) == -1);
+    assert(sec_seal_uplink(KEY, wire, WIRE_ADMISSION - 1, 123, 2, &u, sizeof(u), WIRE_ADMISSION) == -1);
     assert(g_tx_ctr == ctr);
     puts("PASS secure_authenticated_equal_length_padding");
 }

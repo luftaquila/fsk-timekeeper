@@ -357,7 +357,7 @@ static void run_master(int st)
             if ((uint32_t)(now - last) >= 1000u) {
                 last = now;
                 pu_emit_heartbeat(0, now, idle_seq++, 0);
-                if ((uint8_t)(idle_seq % CHECKPOINT_PERIOD_BEACONS) == 0u) { emit_self(0); }
+                if ((uint8_t)(idle_seq % (SENSOR_STATUS_PERIOD_MS / BEACON_PERIOD_MS)) == 0u) { emit_self(0); }
             }
             continue;
         }
@@ -372,7 +372,7 @@ static void run_master(int st)
             int ready = sec_ready() && !radio_needs_reset();
             pu_emit_heartbeat(ready ? capture_now64() : 0, now, sent, (int)reg_count(&g_mac.reg));
             mac_master_report(&g_mac, 1);
-            if ((uint8_t)(g_mac.seq % CHECKPOINT_PERIOD_BEACONS) == 0u) { emit_self(1); }
+            if ((uint8_t)(g_mac.seq % (SENSOR_STATUS_PERIOD_MS / BEACON_PERIOD_MS)) == 0u) { emit_self(1); }
         }
     }
 }

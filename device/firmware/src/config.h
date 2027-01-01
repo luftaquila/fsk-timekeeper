@@ -81,9 +81,7 @@
 #define CAD_TIMEOUT_MS     10u  /* ~2.5 ms CAD (4 symbols, SF7/BW250) + oscillator startup margin */
 #define CAD_DONE_MS        8u   /* a healthy CAD has reported by now, oscillator startup included */
 
-/* Idle checkpoint/two-way refresh this many beacon periods after the last confirmed exchange,
- * in the sensor's last slot. Independent of 8-bit seq wrap. */
-#define CHECKPOINT_PERIOD_BEACONS 5u
+#define CHECKPOINT_PERIOD_BEACONS 2u
 /* A checkpoint request (host `CP`) rides this many consecutive beacons. */
 #define CP_REQ_BEACONS 2u
 

@@ -3,7 +3,7 @@
  *     up to 5 consecutive captures per E line
  *   queue of 40 lines; the head is re-sent every 100 ms until an exact `C <hseq> <boot> <crc>`
  *   `H` every second, `D 0` every 5 s, a sensor `D` with every uplink and every 5 s
- *   a checkpoint per idle sensor every 5 s and one beacon after `CP`; one `P` per PPS edge (seg/n)
+ *   a checkpoint per idle sensor every 2 s and one beacon after `CP`; one `P` per PPS edge (seg/n)
  * Scenario helpers inject the rest. */
 import { crc32Hex } from "../lib/crc32";
 import { MASTER_QUEUE_CAPACITY, USB_PROTO_VERSION, RADIO_PROTO_VERSION, bootIdText, isRadioConfig } from "../lib/protocol";
@@ -80,6 +80,7 @@ export function createFakeTransport({ onLine, onDisconnect }) {
         records: [], // { kind, seq, endSeq, tick, endTick, flags, due }
         lastTick: null,
         lastUplinkAt: Date.now(),
+        phase: sensors.size % 2,
         rssi: -60 - Math.random() * 30,
         snr: 6 + Math.random() * 6,
         batt: 3900 + Math.round(Math.random() * 250),
@@ -361,7 +362,9 @@ export function createFakeTransport({ onLine, onDisconnect }) {
       setInterval(() => {
         for (const [node, s] of sensors) {
           emit(diagLine(node, s));
-          if (periodicCheckpoints && !s.records.length) checkpoint(node);
+        }
+        for (const [node, s] of sensors) {
+          if (periodicCheckpoints && !s.records.length && s.phase === beaconSeq % 2) checkpoint(node);
         }
       }, STATUS_MS),
     );

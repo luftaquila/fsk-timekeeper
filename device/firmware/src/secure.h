@@ -41,7 +41,7 @@ int sec_seal_key(const uint8_t key[32], uint8_t *out, int out_cap, uint8_t type,
                  uint32_t node_id, const void *payload, int payload_len);
 /* Uplink: pad to the received beacon's wire length; the padding is encrypted and must be zero. */
 int sec_seal_uplink(const uint8_t key[32], uint8_t *out, int out_cap, uint32_t node_id,
-                     const void *payload, int payload_len, int wire_len);
+                     unsigned entry, const void *payload, int payload_len, int wire_len);
 
 /* Seal a payload model (payload_len = its sizeof) as [header|ciphertext|mac], advancing the tx
  * counter; node_id = sender (ignored downlink). Returns the wire length, or -1 out too small or
@@ -57,6 +57,10 @@ typedef struct {
 } sec_meta_t;
 int sec_unseal_key(const uint8_t key[32], const uint8_t *in, int in_len, sec_meta_t *meta,
                    void *out_payload, int payload_len);
+/* Use the identity and key bound to the entry at admission. */
+int sec_unseal_uplink(const uint8_t key[32], const uint8_t *in, int in_len, sec_meta_t *meta,
+                      void *out_payload, int payload_len, uint32_t node_id,
+                      uint64_t sensor_boot, uint64_t master_boot);
 uint32_t sec_wire_counter(const uint8_t *wire);
 /* A pinned connection never learns an epoch from an unsolicited packet. */
 int sec_accept_counter(uint32_t *high, uint32_t ctr);

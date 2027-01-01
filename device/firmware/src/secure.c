@@ -105,7 +105,11 @@ int sec_challenge(uint8_t out[16])
 }
 
 int sec_counter_exhausted(void) { return g_tx_ctr >= 0xffffffu; }
-uint32_t sec_wire_counter(const uint8_t *p) { return (uint32_t)p[9] | (uint32_t)p[10] << 8 | (uint32_t)p[11] << 16; }
+uint32_t sec_wire_counter(const uint8_t *wire)
+{
+    const uint8_t *p = wire + (SEC_VT_TYPE(*wire) == PKT_TYPE_UPLINK ? 1 : 9);
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
+}
 int sec_accept_counter(uint32_t *high, uint32_t ctr)
 {
     if (!ctr || ctr > 0xffffffu || ctr <= *high) { return 0; }
@@ -145,20 +149,16 @@ static void build_nonce(uint8_t nonce[24], uint8_t type, uint32_t node_id,
     memcpy(&nonce[14], &ctr, 4);
 }
 
-static int seal_key(const uint8_t key[32], uint8_t *out, int out_cap, uint8_t type, uint32_t node_id,
-                    const void *payload, int payload_len, int padded_wire)
+int sec_seal_key(const uint8_t key[32], uint8_t *out, int out_cap, uint8_t type, uint32_t node_id,
+                    const void *payload, int payload_len)
 {
+    if (type == PKT_TYPE_UPLINK) { return -1; }
     if (!g_provisioned || !g_have_boot_id) { return -4; }
     int has_node = SEC_TYPE_HAS_NODE(type);
     int hdr = has_node ? SEC_HDR_UL : SEC_HDR_DL;
     int packed_len = protocol_payload_size(type, payload_len);
     if (packed_len < 0 || packed_len > WIRE_MAX - hdr - SEC_MAC_LEN) { return -1; }
     int wire = hdr + packed_len + SEC_MAC_LEN;
-    if (padded_wire) {
-        if (type != PKT_TYPE_UPLINK || (padded_wire != WIRE_UPLINK && padded_wire != WIRE_UPLINK_ADMISSION)) { return -1; }
-        wire = padded_wire;
-    }
-    int sealed_len = wire - hdr - SEC_MAC_LEN;
     if (out_cap < wire) { return -1; }
 
     /* The 24-bit wire counter never wraps: refuse instead of reusing a nonce. */
@@ -168,7 +168,6 @@ static int seal_key(const uint8_t key[32], uint8_t *out, int out_cap, uint8_t ty
         crypto_wipe(plain, sizeof(plain));
         return -1;
     }
-    memset(plain + packed_len, 0, (size_t)(sealed_len - packed_len));
     uint32_t ctr = ++g_tx_ctr;
 
     /* Downlink is always the master's: NODE_MASTER goes into the nonce, never on the wire. */
@@ -187,25 +186,73 @@ static int seal_key(const uint8_t key[32], uint8_t *out, int out_cap, uint8_t ty
     build_nonce(nonce, type, nid, g_boot_id, ctr);
 
     crypto_aead_lock(out + hdr,               /* ciphertext */
-                     out + hdr + sealed_len,  /* mac (16) */
+                     out + hdr + packed_len,  /* mac (16) */
                      key, nonce,
                      out, (size_t)hdr,
-                     plain, (size_t)sealed_len);
+                     plain, (size_t)packed_len);
     crypto_wipe(plain, sizeof(plain));
     return wire;
 }
 
-int sec_seal_key(const uint8_t key[32], uint8_t *out, int out_cap, uint8_t type, uint32_t node_id,
-                 const void *payload, int payload_len)
+/* Authenticate the omitted node ID and both boot IDs as associated data. */
+#define DATA_AD_SIZE (SEC_HDR_DATA + 4 + 8 + 8)
+static void data_ad(uint8_t ad[DATA_AD_SIZE], const uint8_t *hdr, uint32_t id,
+                    uint64_t sensor_boot, uint64_t master_boot)
 {
-    return seal_key(key, out, out_cap, type, node_id, payload, payload_len, 0);
+    memcpy(ad, hdr, SEC_HDR_DATA);
+    memcpy(ad + SEC_HDR_DATA, &id, 4);
+    put64(ad + SEC_HDR_DATA + 4, sensor_boot);
+    put64(ad + SEC_HDR_DATA + 12, master_boot);
 }
 
 int sec_seal_uplink(const uint8_t key[32], uint8_t *out, int out_cap, uint32_t node_id,
-                    const void *payload, int payload_len, int wire_len)
+                    unsigned entry, const void *payload, int payload_len, int wire_len)
 {
-    if (wire_len != WIRE_UPLINK && wire_len != WIRE_UPLINK_ADMISSION) { return -1; }
-    return seal_key(key, out, out_cap, PKT_TYPE_UPLINK, node_id, payload, payload_len, wire_len);
+    if (!g_provisioned || !g_have_boot_id) { return -4; }
+    if (!node_id || entry >= MAX_NODES || out_cap < wire_len ||
+        (wire_len != WIRE_UPLINK && wire_len != WIRE_UPLINK_ADMISSION)) { return -1; }
+    if (sec_counter_exhausted()) { return -3; }
+    uint8_t plain[WIRE_UPLINK_ADMISSION - SEC_HDR_DATA - SEC_MAC_LEN] = {0};
+    if (protocol_encode(plain, sizeof(plain), PKT_TYPE_UPLINK, payload, payload_len) != PL_UPLINK) { return -1; }
+    const uplink_pl_t *u = payload;
+    uint32_t ctr = ++g_tx_ctr;
+    out[0] = SEC_VT(PROTO_VER, PKT_TYPE_UPLINK);
+    memcpy(out + 1, &ctr, 3);
+    out[SEC_DATA_ENTRY_OFFSET] = (uint8_t)entry;
+    uint8_t nonce[24], ad[DATA_AD_SIZE];
+    data_ad(ad, out, node_id, g_boot_id, u->master_boot_id);
+    build_nonce(nonce, PKT_TYPE_UPLINK, node_id, g_boot_id, ctr);
+    crypto_aead_lock(out + SEC_HDR_DATA, out + wire_len - SEC_MAC_LEN, key, nonce,
+                     ad, sizeof(ad), plain, (size_t)(wire_len - SEC_HDR_DATA - SEC_MAC_LEN));
+    crypto_wipe(plain, sizeof(plain));
+    return wire_len;
+}
+
+int sec_unseal_uplink(const uint8_t key[32], const uint8_t *in, int n, sec_meta_t *meta,
+                      void *out_payload, int payload_len, uint32_t node_id,
+                      uint64_t sensor_boot, uint64_t master_boot)
+{
+    if (!g_provisioned) { return -3; }
+    if (!node_id || payload_len != sizeof(uplink_pl_t) || (n != WIRE_UPLINK && n != WIRE_UPLINK_ADMISSION) ||
+        in[0] != SEC_VT(PROTO_VER, PKT_TYPE_UPLINK) || in[SEC_DATA_ENTRY_OFFSET] >= MAX_NODES) { return -1; }
+    uint32_t ctr = sec_wire_counter(in);
+    if (!ctr) { return -1; }
+    uint8_t nonce[24], ad[DATA_AD_SIZE], plain[WIRE_UPLINK_ADMISSION - SEC_HDR_DATA - SEC_MAC_LEN];
+    int len = n - SEC_HDR_DATA - SEC_MAC_LEN;
+    data_ad(ad, in, node_id, sensor_boot, master_boot);
+    build_nonce(nonce, PKT_TYPE_UPLINK, node_id, sensor_boot, ctr);
+    int r = crypto_aead_unlock(plain, in + n - SEC_MAC_LEN, key, nonce, ad, sizeof(ad),
+                               in + SEC_HDR_DATA, (size_t)len) == 0 ? 0 : -2;
+    if (!r) {
+        for (int i = PL_UPLINK; i < len; i++) { if (plain[i]) { r = -1; break; } }
+    }
+    if (!r) { r = protocol_decode(out_payload, payload_len, PKT_TYPE_UPLINK, plain, PL_UPLINK); }
+    if (!r) {
+        ((uplink_pl_t *)out_payload)->master_boot_id = master_boot;
+        *meta = (sec_meta_t){.type = PKT_TYPE_UPLINK, .node_id = node_id, .boot_id = sensor_boot, .ctr = ctr};
+    }
+    crypto_wipe(plain, sizeof(plain));
+    return r;
 }
 
 int sec_seal(uint8_t *out, int out_cap, uint8_t type, uint32_t node_id,
@@ -251,7 +298,7 @@ int sec_unseal_key(const uint8_t key[32], const uint8_t *in, int in_len, sec_met
                void *out_payload, int payload_len)
 {
     if (!g_provisioned) { return -3; }
-    if (in_len < 1) { return -1; }
+    if (in_len < 1 || SEC_VT_TYPE(in[0]) == PKT_TYPE_UPLINK) { return -1; }
 
     uint8_t vt = in[0];
     if (SEC_VT_VER(vt) != PROTO_VER) { return -4; }
@@ -260,16 +307,13 @@ int sec_unseal_key(const uint8_t key[32], const uint8_t *in, int in_len, sec_met
     int packed_len = protocol_payload_size(SEC_VT_TYPE(vt), payload_len);
     if (packed_len < 0 || packed_len > WIRE_MAX - hdr - SEC_MAC_LEN) { return -1; }
     int wire = hdr + packed_len + SEC_MAC_LEN;
-    if (in_len != wire && !(SEC_VT_TYPE(vt) == PKT_TYPE_UPLINK && in_len == WIRE_UPLINK_ADMISSION)) { return -1; }
+    if (in_len != wire) { return -1; }
     int sealed_len = in_len - hdr - SEC_MAC_LEN;
 
     uint8_t plain[WIRE_MAX];
     if (!sec_wire_counter(in)) { return -1; }
     sec_meta_t decoded_meta;
     int r = open_sealed(key, in, hdr, has_node, sealed_len, plain, &decoded_meta);
-    if (r == 0) {
-        for (int i = packed_len; i < sealed_len; i++) { if (plain[i]) { r = -1; break; } }
-    }
     if (r == 0) { r = protocol_decode(out_payload, payload_len, SEC_VT_TYPE(vt), plain, packed_len); }
     if (r == 0) { *meta = decoded_meta; }
     crypto_wipe(plain, sizeof(plain));
