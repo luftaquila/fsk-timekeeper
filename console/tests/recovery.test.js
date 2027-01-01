@@ -619,6 +619,25 @@ it("protects recent, open, local and remapped evidence and all START checkpoints
   assert.deepEqual(kept.map(r => r.seq), [1, 2, 3, 4, 5, 6, 8, 10, 11]);
 });
 
+it("bounds compressed pages before and during inflation", async () => {
+  const data = { runs: [], events: [reviewedEvent(1)], log: [], pps: [], quarantine: [] };
+  const text = await backup.pack([], data);
+  const file = JSON.parse(text);
+  await assert.rejects(backup.unpack(JSON.stringify({ ...file, version: 3 })), /Unsupported/);
+  const [size, payload] = file.recovery.events[0];
+  for (const bytes of [size - 1, size + 1]) {
+    file.recovery.events = [[bytes, payload]];
+    file.sha256 = await backup.checksum({ History: [], runs: [], events: [await backup.checksum(file.recovery.events)],
+      pps: [], quarantine: [], log: [] });
+    await assert.rejects(backup.unpack(JSON.stringify(file)), /compressed backup page/);
+  }
+  file.recovery.events = [[4 * 1024 * 1024 + 1, payload]];
+  await assert.rejects(backup.unpack(JSON.stringify(file)), /compressed backup page/);
+  file.recovery.events = Array(49).fill([4 * 1024 * 1024, payload]);
+  await assert.rejects(backup.unpack(JSON.stringify(file)), /Expanded backup/);
+  await assert.rejects(backup.pack([], { ...data, pps: new Array(691202) }), /Invalid pps records/);
+});
+
 it("restores multi-page CP and PPS, preserves extra fields and rolls back a late conflict", { timeout: 20000 }, async () => {
   await boot();
   const events = [], pps = [];
@@ -629,18 +648,17 @@ it("restores multi-page CP and PPS, preserves extra fields and rolls back a late
     events.push({ ...parseEventLine(raw).rows[0], seq: i, received_at: i });
     pps.push({ master_boot_id: "18446744073709551615", tick: String(i*16000000), n: i, seg: 1, utc: i, received_at: i });
   }
-  events[1].extra = "retain"; events[2].rssi = -88; pps[2].extra = "retain";
+  events[1].extra = "보존"; events[2].rssi = -88; pps[2].extra = "retain";
   const data = { runs: [], events, pps, quarantine: [], log: [] };
   const text = await backup.pack([], data);
   const file = JSON.parse(text);
-  assert.equal(file.recovery.events[0].length, 4);
-  assert.equal(file.recovery.pps[0].length, 6);
-  assert.equal(file.recovery.events[1].extra, "retain");
-  assert.equal(file.recovery.events[2].rssi, -88);
-  assert.equal(file.recovery.pps[2].extra, "retain");
+  for (const pages of [file.recovery.events, file.recovery.pps]) {
+    assert.equal(pages.length, 2);
+    assert.ok(pages[0][1].length < pages[0][0]);
+  }
   const decoded = await backup.unpack(text);
   assert.deepEqual(decoded, data);
-  file.recovery.events.at(-1)[1]++;
+  file.recovery.events.at(-1)[0]++;
   await assert.rejects(backup.unpack(JSON.stringify(file)), /integrity/);
   await backup.merge(decoded);
   const snapshot = await backup.snapshot();

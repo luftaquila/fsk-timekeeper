@@ -1,4 +1,6 @@
 /* Portable JSON recovery. Local DB keys are remapped; imported runs never arm hardware. */
+import { deflateSync, inflateSync, strFromU8, strToU8 } from "fflate";
+import { PPS_RETENTION_MS } from "./constants";
 import * as eventLog from "./eventLog";
 import * as runLog from "./runLog";
 import * as deviceLog from "./deviceLog";
@@ -11,9 +13,13 @@ import { freezeCalibration } from "./calibration";
 import { RUN_SCHEMA, isRecord } from "./engine";
 
 export const MAX_BACKUP_BYTES = 64 * 1024 * 1024;
-const VERSION = 3;
+const VERSION = 4;
 const PAGE = 2048;
 const MAX_ROWS = 500000;
+const MAX_PAGE_BYTES = 4 * 1024 * 1024;
+const MAX_EXPANDED_BYTES = 192 * 1024 * 1024;
+// PPS pruning runs at startup. Allow one more day of edges.
+const rowLimit = name => name === "pps" ? PPS_RETENTION_MS / 1000 + 86401 : MAX_ROWS;
 const stores = { runs: runLog.STORE_RUNS, events: eventLog.STORE_EVENTS,
   pps: eventLog.STORE_PPS, quarantine: eventLog.STORE_QUARANTINE, log: eventLog.STORE_LOG };
 const fail = message => { throw new Error(message); };
@@ -133,27 +139,54 @@ function compact(name, row) {
   return tuple;
 }
 
-function checkRows(name, rows) {
-  if (!Array.isArray(rows) || rows.length > MAX_ROWS) fail("Invalid " + name + " records.");
+function encodePage(rows) {
+  const bytes = strToU8(JSON.stringify(rows));
+  if (bytes.length > MAX_PAGE_BYTES) fail("Backup page too large.");
+  return [bytes.length, btoa(strFromU8(deflateSync(bytes), true))];
+}
+
+function decodePage([size, payload]) {
+  try {
+    // One extra byte distinguishes oversized output from an exact fit.
+    const bytes = inflateSync(strToU8(atob(payload), true), { out: new Uint8Array(size + 1) });
+    if (bytes.length !== size) fail("Invalid page size.");
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    fail("Invalid compressed backup page.");
+  }
 }
 
 // The checksum covers ordered page hashes per store.
 async function pages(History, data, write) {
   const manifest = {};
+  let expanded = 0;
   const names = ["History", ...Object.keys(stores)];
   for (const [index, name] of names.entries()) {
     const rows = name === "History" ? History : data[name];
-    checkRows(name, rows);
+    const compressed = name === "events" || name === "pps";
+    const encoded = compressed && !write;
+    const limit = encoded ? Math.ceil(rowLimit(name) / PAGE) : rowLimit(name);
+    if (!Array.isArray(rows) || rows.length > limit) fail("Invalid " + name + " records.");
     if (write) {
       if (index === 1) write(',"recovery":{');
       write((index === 1 ? "" : ",") + JSON.stringify(name) + ":[");
     }
     const hashes = [];
     manifest[name] = hashes;
-    for (let start = 0; start < rows.length; start += PAGE) {
-      let page = rows.slice(start, start + PAGE);
-      if (write) page = page.map(row => compact(name, row));
+    const step = encoded ? 1 : PAGE;
+    for (let start = 0; start < rows.length; start += step) {
+      let page = rows.slice(start, start + step);
+      if (write && compressed) page = page.map(row => compact(name, row));
       validateTree(page);
+      if (compressed) {
+        if (write) page = [encodePage(page)];
+        const entry = page[0];
+        if (!Array.isArray(entry) || entry.length !== 2 || !uint(entry[0]) || !entry[0] ||
+            entry[0] > MAX_PAGE_BYTES || typeof entry[1] !== "string" || !entry[1] ||
+            entry[1].length > MAX_PAGE_BYTES * 2) fail("Invalid compressed backup page.");
+        expanded += entry[0];
+        if (expanded > MAX_EXPANDED_BYTES) fail("Expanded backup exceeds the size limit.");
+      }
       if (write) {
         const text = JSON.stringify(page, null, name === "History" ? 2 : 0);
         write((start ? "," : "") + text.slice(1, -1));
@@ -269,11 +302,16 @@ export async function unpack(text) {
   const data = file.recovery;
   if (file.sha256 !== await pages(file.History, data)) fail("JSON integrity check failed.");
   for (const name of ["events", "pps"]) {
-    const rows = data[name];
-    for (let start = 0; start < rows.length; start += PAGE) {
-      if (start) await new Promise(resolve => setTimeout(resolve, 0));
-      for (let i = start; i < Math.min(start + PAGE, rows.length); i++) rows[i] = expand(name, rows[i]);
+    const encoded = data[name], rows = [];
+    for (const [i, entry] of encoded.entries()) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 0));
+      const page = decodePage(entry);
+      if (!Array.isArray(page) || !page.length || page.length > PAGE || rows.length + page.length > rowLimit(name) ||
+          (i < encoded.length - 1 && page.length !== PAGE)) fail("Invalid " + name + " page.");
+      validateTree(page);
+      for (const row of page) rows.push(expand(name, row));
     }
+    data[name] = rows;
   }
   const ids = new Set();
   for (const r of data.runs) {
