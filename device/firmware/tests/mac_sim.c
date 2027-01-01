@@ -219,8 +219,13 @@ int capture_sensor_loss(uint64_t *first_tick, uint64_t *last_tick, uint32_t *fir
     return 1;
 }
 
+static int edge_during_checkpoint;
 int capture_sensor_checkpoint(uint64_t *tick, uint32_t *seq)
 {
+    if (edge_during_checkpoint) {
+        edge_during_checkpoint = 0;
+        isr_edge(cur, cur->now_us);
+    }
     *tick = capture_now64();
     *seq = cur->cseq;
     return cur->rt == cur->rh && !cur->loss_pending;
@@ -426,10 +431,10 @@ int sec_seal_key(const uint8_t key[32], uint8_t *out, int cap, uint8_t type, uin
     seal_context(p, len, type);
     int r = real_sec_seal_key(key, out, cap, type, id, p, len); cur->tx_ctr = g_tx_ctr; return r;
 }
-int sec_seal_uplink(const uint8_t key[32], uint8_t *out, int cap, uint32_t id, const void *p, int len, int wire_len)
+int sec_seal_uplink(const uint8_t key[32], uint8_t *out, int cap, uint32_t id, unsigned entry, const void *p, int len, int wire_len)
 {
     seal_context(p, len, PKT_TYPE_UPLINK);
-    int r = real_sec_seal_uplink(key, out, cap, id, p, len, wire_len); cur->tx_ctr = g_tx_ctr; return r;
+    int r = real_sec_seal_uplink(key, out, cap, id, entry, p, len, wire_len); cur->tx_ctr = g_tx_ctr; return r;
 }
 
 /* ---- host: parses E lines, checks their crc, acks ------------------------ */
@@ -464,7 +469,7 @@ int usb_write(const char *s)
         strcpy(copy, s);
         unsigned count = 0;
         for (char *p = strtok(copy, " \n"); p && count < 40; p = strtok(NULL, " \n")) { fields[count++] = p; }
-        assert(count == 33);
+        assert(count == 35);
         uint32_t id = (uint32_t)strtoul(fields[1], NULL, 16);
         for (int i = 1; i < n_nodes; i++) if (nodes[i].sender_id == id) {
             timing_report[i].at_us = cur->now_us;
@@ -833,7 +838,6 @@ static void sync_reports(unsigned count, int failure)
     check_slots(0);
     assert(timing_checks > 200);
     if (!failure) {
-        /* No echo loop: one checkpoint and one status per idle node per 5 s, five nodes too. */
         for (int n = 1; n < n_nodes; n++) {
             unsigned checkpoints = 0, reports = 0;
             for (unsigned i = 0; i < air_n; i++) {
@@ -844,7 +848,7 @@ static void sync_reports(unsigned count, int failure)
                 if (p->kind == UL_KIND_CHECKPOINT) { checkpoints++; }
                 else { assert(p->kind == UL_KIND_SYNC); reports++; }
             }
-            if (checkpoints != 20 || reports != 20) {
+            if (checkpoints != 50 || reports != 0) {
                 fprintf(stderr, "idle node %d: %u checkpoints, %u reports / 100 s\n", n, checkpoints, reports);
                 abort();
             }
@@ -879,20 +883,20 @@ static unsigned report_air;
 static void report_retry_hook(uint64_t us)
 {
     mac_sensor_t *s = &nodes[1].s;
-    if (us >= 30000000u && !report_rejected && s->sync_report_pending && !s->tx_busy) {
+    if (us >= 30000000u && !report_rejected && s->report_pending && !s->tx_busy) {
         nodes[1].reject_tx_once = 1;
         report_air = air_n;
         report_rejected = 1;
     }
     if (report_rejected && !nodes[1].reject_tx_once && !report_kept) {
-        assert(s->sync_report_pending && !s->tx_busy && air_n == report_air);
+        assert(s->report_pending && !s->tx_busy && air_n == report_air);
         report_kept = 1;
     }
-    if (report_kept && !s->sync_report_pending && !report_retried) {
+    if (report_kept && !s->report_pending && !report_retried) {
         assert(air_n > report_air);
         const tx_t *x = &air[air_n - 1];
         const uplink_pl_t *p = (const uplink_pl_t *)x->plain;
-        assert(x->src == 1 && p->kind == UL_KIND_SYNC);
+        assert(x->src == 1 && p->kind == UL_KIND_CHECKPOINT);
         report_retried = 1;
     }
     timing_hook(us);
@@ -906,6 +910,86 @@ static void sync_reports_retry(void)
     assert(report_rejected && report_kept && report_retried);
     check_slots(0);
     puts("PASS sync_reports_retry_after_tx_start_failure");
+}
+
+/* All five DATA slots in each frame across beacon sequence wrap. */
+static void simultaneous_reports(void)
+{
+    add_node(1, 0, 0, 0);
+    for (int n = 1; n <= 5; n++) {
+        add_node(0, 0x12340000u + n, 17 * n - 50, 0);
+        for (uint64_t t = 252001000u; t < 260000000u; t += 1000000u) { edge_at(n, t); }
+    }
+    run(262000000u, NULL);
+    unsigned full = 0;
+    for (unsigned k = 0; k < air_n; k++) {
+        const tx_t *x = &air[k];
+        if (!is_beacon(x) || x->start_us < 253000000u || x->start_us >= 261000000u) { continue; }
+        const beacon_pl_t *b = (const beacon_pl_t *)x->plain;
+        assert(x->len == 75 && k >= MAX_NODES);
+        for (unsigned j = 0; j < MAX_NODES; j++) {
+            const tx_t *prev = &air[k - MAX_NODES + j];
+            const uplink_pl_t *u = (const uplink_pl_t *)prev->plain;
+            assert(prev->len == 75 && prev->data[4] == j && u->kind == UL_KIND_EDGES);
+            assert(b->slot[j].ack_seq == u->ev_seq && b->rx_delta[j]);
+            uint64_t start = b->m_tx_prev + (SLOT_OFFSET_MS + j * SLOT_LEN_MS) * (uint64_t)TICKS_PER_MS;
+            assert(start + b->rx_delta[j] - 1 == local_tick(&nodes[0], prev->end_us));
+        }
+        full++;
+    }
+    assert(full == 8);
+    check_slots(0);
+    puts("PASS five_acks_and_five_slot_timestamps_in_one_beacon");
+
+    host_acks = 0;
+    run(277000000u, NULL);
+    assert(!mq.overflow && mq_depth(&mq) >= 37 && mq_depth(&mq) <= 38);
+    host_acks = 1;
+    run(279000000u, NULL);
+    assert(!mq_depth(&mq));
+    puts("PASS five_idle_sensors_15s_without_usb_ack");
+}
+
+static void report_deadlines(void)
+{
+    add_node(1, 0, 0, 0); add_node(0, 0x12340001u, 0, 0);
+    run(30900000u, NULL);
+    reg_entry_t *e = reg_lookup(&mm.reg, nodes[1].sender_id);
+    assert(e && e->rx_id && nodes[1].s.entry == 0);
+    uint32_t last = e->rx_id;
+    nodes[1].disabled = 1;
+    run(32600000u, NULL);
+    uint64_t due = mm.cycle_tx + (SLOT_OFFSET_MS + MAX_NODES * SLOT_LEN_MS) * (uint64_t)TICKS_PER_MS;
+    assert(e->report_deadline == due && reg_receipt(e, due - 1) == last && !reg_receipt(e, due));
+    assert(e->rx_id == last);
+    run(32900000u, NULL);
+    assert(!e->rx_id && e->diag_valid && reg_state(e, 32900) == PU_STATE_OK);
+    assert(strstr(last_d, " 1 00000000 0\n"));
+    nodes[1].disabled = 0;
+    run(33900000u, NULL);
+    assert(e->rx_id > last); /* catch up on the next non-mandatory frame */
+    run(34900000u, NULL);
+    last = e->rx_id;
+    nodes[1].xtal = 0;
+    run(35900000u, NULL);
+    assert(e->rx_id > last && !(e->diag.health & HEALTH_CLOCK_XTAL));
+    nodes[1].xtal = 1;
+    run(40900000u, NULL);
+    assert(e->rx_id && e->diag.health == HEALTH_EVENT_REQUIRED);
+    nodes[0].jam_from_us = 41900000u; nodes[0].jam_to_us = 42300000u;
+    run(42900000u, NULL);
+    assert(!e->rx_id); /* an unsent beacon cannot postpone a missed report */
+    run(43900000u, NULL);
+    assert(e->rx_id);
+    puts("PASS first_miss_recovery_early_clock_fault_and_skipped_beacon");
+
+    edge_during_checkpoint = 1;
+    run(44900000u, NULL);
+    const tx_t *x = &air[air_n - 1];
+    const uplink_pl_t *p = (const uplink_pl_t *)x->plain;
+    assert(!edge_during_checkpoint && x->src == 1 && p->kind == UL_KIND_EDGES);
+    assert(p->capture_seq == 1 && p->u.edges.count == 1);
+    puts("PASS capture_racing_checkpoint_uses_same_slot");
 }
 
 static void steady(void)
@@ -1208,8 +1292,7 @@ static void xtal_lost_hook(uint64_t us)
     if (us == 30000000u) { nodes[1].xtal = 0; } /* the crystal stays down */
 }
 
-/* A crystal-less sensor discards every anchor (always reports the oldest) yet must not take
- * every frame's two-way reply: the others keep fresh anchors and all their captures stamped. */
+/* Exclude the RC-clocked sensor from sync replies. */
 static void xtal_lost(void)
 {
     add_node(1, 0, 0, 0);
@@ -1224,7 +1307,10 @@ static void xtal_lost(void)
     for (unsigned i = 0; i < air_n; i++) {
         if (!is_beacon(&air[i]) || air[i].start_us < 32000000u) { continue; }
         const beacon_pl_t *b = (const beacon_pl_t *)air[i].plain;
-        if (b->flags & BEACON_RX_PREV_VALID) { assert(b->rx_entry != rc_entry); replies++; }
+        uint8_t slots[SLOT_COUNT]; mac_normal_schedule(b, slots);
+        for (unsigned j = 0; j < MAX_NODES; j++) {
+            if (b->rx_delta[j]) { assert(SLOT_ENTRY(slots[j]) != rc_entry); replies++; }
+        }
     }
     assert(replies > 0);
     unsigned interp, lost;
@@ -1275,7 +1361,8 @@ static void inject_uplink(uplink_pl_t *u)
 {
     uint8_t wire[WIRE_MAX];
     cur = &nodes[1];
-    int n = sec_seal_key(cur->s.data_key, wire, sizeof wire, PKT_TYPE_UPLINK, cur->sender_id, u, sizeof *u);
+    int n = sec_seal_uplink(cur->s.data_key, wire, sizeof wire, cur->sender_id, 0, u, sizeof *u, WIRE_UPLINK);
+    assert(n == WIRE_UPLINK);
     cur = &nodes[0];
     memcpy(cur->pkt, wire, (size_t)n);
     cur->pkt_len = n; cur->have_pkt = 1;
@@ -1308,6 +1395,7 @@ static void roundtrip_binding(void)
     reg_entry_t *e = reg_lookup(&mm.reg, nodes[1].sender_id);
     assert(e && nodes[1].s.timing_ready);
     uint16_t ack = e->ack_seq; int have_ack = e->have_ack;
+    uint32_t saved_receipt = e->rx_id;
     unsigned depth = mq_depth(&mq);
     unsigned entry = (unsigned)(e - mm.reg.e);
     uint8_t wire[WIRE_MAX];
@@ -1315,24 +1403,25 @@ static void roundtrip_binding(void)
                      .master_boot_id = nodes[0].boot_id, .ev_seq = 500,
                      .diag.health = HEALTH_CLOCK_XTAL};
     memset(mm.schedule, 0, sizeof(mm.schedule)); mm.schedule[0] = SLOT_ROLE_DATA | entry;
-    mm.cycle_ready = 1; mm.cycle_wire_len = WIRE_UPLINK; mm.reply_valid = 0;
+    mm.cycle_ready = 1; mm.cycle_wire_len = WIRE_UPLINK; mm.reply_delta[0] = 0;
     mm.cycle_tx = local_tick(&nodes[0], now_global) - (SLOT_OFFSET_MS + 50u) * TICKS_PER_MS;
     for (unsigned attempt = 0; attempt < 4; attempt++) {
         u.beacon_ctr = mm.beacon_ctr + (attempt == 0 ? 1u : 0u);
         cur = &nodes[1];
-        int n = sec_seal_uplink(cur->s.data_key, wire, sizeof(wire), cur->sender_id,
+        int n = sec_seal_uplink(cur->s.data_key, wire, sizeof(wire), cur->sender_id, entry,
                                &u, sizeof(u), attempt == 1 ? WIRE_UPLINK_ADMISSION : WIRE_UPLINK);
         assert(n > 0);
         if (attempt == 2) { mm.cycle_ready = 0; }
         if (attempt == 3) { mm.cycle_ready = 1; }
         replay_wire(0, wire, n);
-        assert(!!mm.reply_valid == (attempt == 3));
+        assert(!!mm.reply_delta[0] == (attempt == 3));
+        assert((e->rx_id != saved_receipt) == (attempt == 3));
         assert(e->ack_seq == ack && e->have_ack == have_ack && mq_depth(&mq) == depth);
     }
-    assert(mm.reply_entry == entry && mm.reply_link == e->link_id);
-    uint64_t reply = mm.reply_rx;
+    assert(mm.reply_link[0] == e->link_id);
+    uint64_t reply = mm.reply_delta[0];
     replay_wire(0, wire, WIRE_UPLINK); /* replay cannot change the selected capture */
-    assert(mm.reply_rx == reply);
+    assert(mm.reply_delta[0] == reply);
     puts("PASS roundtrip_frame_length_counter_and_probe_ack_binding");
 }
 static void session_replay(void)
@@ -1553,7 +1642,7 @@ static void init_recovery(void)
     add_node(1, 0, 0, 0);
     add_node(0, 0x12345678u, 0, 0);
     assert(mq_push_timebase_end(&mq, nodes[0].boot_id, 1234));
-    mq_item_t queued = mq.item[mq.head];
+    mq_record_t queued = mq.item[mq.head];
     sq_push_edge(&nodes[1].s.q, 1, 5678, HEALTH_EVENT_REQUIRED, 0);
     for (int i = 0; i < n_nodes; i++) {
         cur = &nodes[i];
@@ -1781,6 +1870,7 @@ static void reauth_health_hook(uint64_t us)
     if (us > 40000000u && e && e->link_id != reauth_old_link && !reauth_health_checked) {
         assert(!sync_health(&nodes[1].s.sync, local_tick(&nodes[1], us), nodes[1].xtal));
         assert(e->have_ack && e->ack_seq == reauth_old_ack);
+        assert(!e->rx_id && !e->report_deadline);
         assert(!e->diag_valid && e->diag.health == 0 && e->diag.sync_age_ms == UINT16_MAX);
         /* The console gets an invalidated D immediately, even without ?STATUS. */
         assert(strstr(last_d, " OK ") && strstr(last_d, " 1 0 0 RC 65535 "));
@@ -1879,6 +1969,8 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "reauth_health")) { reauth_health(); }
     else if (!strcmp(argv[1], "join_uptime")) { join_uptime(); }
     else if (!strcmp(argv[1], "join_backoff")) { join_backoff(); }
+    else if (!strcmp(argv[1], "report_deadlines")) { report_deadlines(); }
+    else if (!strcmp(argv[1], "simultaneous_reports")) { simultaneous_reports(); }
     else if (!strcmp(argv[1], "steady")) { steady(); }
     else if (!strcmp(argv[1], "radio_delay_3")) { radio_delay(3, 0); }
     else if (!strcmp(argv[1], "radio_delay_5")) { radio_delay(5, 0); }

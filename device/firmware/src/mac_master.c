@@ -11,6 +11,7 @@
 #include "meas.h"
 #include "secure.h"
 #include "mac_radio.h"
+#include "mac_schedule.h"
 
 #define TPM ((uint64_t)TICKS_PER_MS)
 #define BEACON_PERIOD_TICKS ((uint64_t)BEACON_PERIOD_MS * TPM)
@@ -39,7 +40,8 @@ void mac_master_session(mac_master_t *m)
     reg_session(&m->reg);
     m->m_tx_valid = 0;
     m->cycle_ready = 0;
-    m->reply_valid = 0;
+    memset(m->reply_delta, 0, sizeof(m->reply_delta));
+    m->last_rx_id = 0;
     m->tx_state = MASTER_TX_IDLE;
     master_admission_session(&m->admission, board_millis());
 }
@@ -72,6 +74,12 @@ static void emit_sensor(const reg_entry_t *e, uint32_t now_ms)
     d.reset_reason = e->diag.reset_reason;
     d.sensor_boot_id = e->sensor_boot;
     d.master_boot_id = sec_boot_id();
+    uint64_t tick = capture_now64();
+    d.rx_id = reg_receipt(e, tick);
+    if (d.rx_id) {
+        d.rx_remaining_ms = (uint32_t)((e->report_deadline - tick) / TPM);
+        if (!d.rx_remaining_ms) { d.rx_id = 0; }
+    }
     pu_emit_diag(&d);
 }
 
@@ -115,6 +123,58 @@ static void on_admission(mac_master_t *m, const uint8_t *buf, int n)
     }
 }
 
+/* Late DATA can deliver evidence but cannot refresh diagnostics or sync. */
+static int current_reception(mac_master_t *m, unsigned entry, const uplink_pl_t *u, int n, uint64_t rx)
+{
+    if (!m->cycle_ready || n != m->cycle_wire_len || u->beacon_ctr != m->beacon_ctr) { return 0; }
+    reg_entry_t *e = &m->reg.e[entry];
+    for (unsigned j = 0; j < MAX_NODES; j++) {
+        if (m->schedule[j] != (SLOT_ROLE_DATA | entry)) { continue; }
+        uint64_t start = m->cycle_tx + (SLOT_OFFSET_MS + j * SLOT_LEN_MS) * TPM;
+        if (rx < start || rx > start + (SLOT_LEN_MS - LBT_LISTEN_MS) * TPM) { continue; }
+        if (u->diag.health & HEALTH_CLOCK_XTAL) {
+            m->reply_delta[j] = 1u + (uint32_t)(rx - start);
+            m->reply_link[j] = e->link_id;
+        }
+        /* Use the latest possible slot end until TxDone, even if the beacon is skipped. */
+        uint64_t due = m->next_beacon;
+        if (!mac_report_due(m->seq, entry)) { due += BEACON_PERIOD_TICKS; }
+        e->report_deadline = due + (BEACON_ACCESS_MS + TX_SETUP_MS + SLOT_OFFSET_MS +
+                                    MAX_NODES * SLOT_LEN_MS) * TPM + LORA_TOA_US(WIRE_ADMISSION) * (TPM / 1000u);
+        e->rx_id = ++m->last_rx_id;
+        return 1;
+    }
+    return 0;
+}
+
+static void tighten_deadlines(mac_master_t *m)
+{
+    uint8_t seen = 0;
+    for (unsigned j = MAX_NODES; j > 0; j--) {
+        uint8_t slot = m->schedule[j - 1];
+        if (SLOT_ROLE(slot) != SLOT_ROLE_DATA) { continue; }
+        unsigned i = SLOT_ENTRY(slot);
+        if (seen & (1u << i)) { continue; } /* last slot per sensor */
+        seen |= (uint8_t)(1u << i);
+        reg_entry_t *e = &m->reg.e[i];
+        if (!e->rx_id || !mac_report_due(m->cycle_seq, i)) { continue; }
+        uint64_t end = m->cycle_tx + (SLOT_OFFSET_MS + j * SLOT_LEN_MS) * TPM;
+        if (end < e->report_deadline) { e->report_deadline = end; }
+    }
+}
+
+static void expire_reports(mac_master_t *m)
+{
+    uint64_t now = capture_now64();
+    for (unsigned i = 0; i < MAX_NODES; i++) {
+        reg_entry_t *e = &m->reg.e[i];
+        if (e->rx_id && now >= e->report_deadline) {
+            e->rx_id = 0;
+            emit_sensor(e, board_millis());
+        }
+    }
+}
+
 static void on_uplink(mac_master_t *m, const uint8_t *buf, int n, float rssi, float snr,
                        int have_rx, uint64_t rx_tick)
 {
@@ -127,39 +187,24 @@ static void on_uplink(mac_master_t *m, const uint8_t *buf, int n, float rssi, fl
         on_admission(m, buf, n); return;
     }
     if (SEC_VT_TYPE(buf[0]) != PKT_TYPE_UPLINK || (n != WIRE_UPLINK && n != WIRE_UPLINK_ADMISSION)) { return; }
-    uint32_t id; memcpy(&id, buf + 12, 4);
-    reg_entry_t *e = reg_lookup(&m->reg, id);
-    if (!e || !e->have_boot || !e->link_id) { m->auth_drop++; return; }
+    unsigned entry = buf[SEC_DATA_ENTRY_OFFSET];
+    if (entry >= MAX_NODES) { m->auth_drop++; return; }
+    reg_entry_t *e = &m->reg.e[entry];
+    if (!e->used || !e->have_boot || !e->link_id) { m->auth_drop++; return; }
     sec_meta_t meta; uplink_pl_t u;
-    if (sec_unseal_key(e->data_key, buf, n, &meta, &u, sizeof(u)) ||
-        meta.boot_id != e->sensor_boot || u.master_boot_id != sec_boot_id()) { m->auth_drop++; return; }
+    if (sec_unseal_uplink(e->data_key, buf, n, &meta, &u, sizeof(u), e->id,
+                          e->sensor_boot, sec_boot_id())) { m->auth_drop++; return; }
     if (!sec_accept_counter(&e->rx.max_ctr, meta.ctr)) { e->sec_drop++; return; }
-    /* Reply to the oldest reported anchor (ties rotate); beacon_ctr pins the uplink to this frame.
-     * A sensor without its crystal drops every anchor (mac_sensor.c): its age would always win. */
-    unsigned entry = (unsigned)(e - m->reg.e);
-    if (have_rx && m->cycle_ready && n == m->cycle_wire_len && u.beacon_ctr == m->beacon_ctr &&
-        (u.diag.health & HEALTH_CLOCK_XTAL) &&
-        (!m->reply_valid || u.diag.sync_age_ms > m->reply_age_ms ||
-         (u.diag.sync_age_ms == m->reply_age_ms &&
-          entry == m->cycle_seq % CHECKPOINT_PERIOD_BEACONS && m->reply_entry != entry))) {
-        for (unsigned j = 0; j < SLOT_COUNT; j++) {
-            if (m->schedule[j] != (SLOT_ROLE_DATA | entry)) { continue; }
-            uint64_t start = m->cycle_tx + (SLOT_OFFSET_MS + j * SLOT_LEN_MS) * TPM;
-            /* Keep the existing guard for the two radio event delays. */
-            if (rx_tick < start || rx_tick > start + (SLOT_LEN_MS - LBT_LISTEN_MS) * TPM) { continue; }
-            m->reply_rx = rx_tick; m->reply_entry = (uint8_t)entry;
-            m->reply_age_ms = u.diag.sync_age_ms;
-            m->reply_link = e->link_id; m->reply_valid = 1;
-            break;
-        }
-    }
     uint32_t now_ms = board_millis();
-    e->heard_ms = now_ms;
-    e->rssi = rssi;
-    e->snr = snr;
-    e->diag = u.diag;
-    e->diag_valid = 1;
-    if (!(u.flags & EVENT_TIME_UNKNOWN) && u.kind != 0u) {
+    int current = have_rx && current_reception(m, entry, &u, n, rx_tick);
+    if (current) {
+        e->heard_ms = now_ms;
+        e->rssi = rssi;
+        e->snr = snr;
+        e->diag = u.diag;
+        e->diag_valid = 1;
+    }
+    if (current && !(u.flags & EVENT_TIME_UNKNOWN) && u.kind != UL_KIND_SYNC) {
         uint64_t now_t = capture_now64();
         e->lat_ms = now_t > u.tick ? (uint32_t)((now_t - u.tick) / TPM) : 0u;
     }
@@ -176,6 +221,7 @@ static void on_uplink(mac_master_t *m, const uint8_t *buf, int n, float rssi, fl
             if (mq_push_uplink(m->q, e->id, e->sensor_boot, &u, rssi, snr)) { e->ack_seq = u.ev_seq; }
         }
     }
+    if (!current) { return; }
     e->last_state = reg_state(e, now_ms);
     emit_sensor(e, now_ms);
     pu_emit_join(e->id, (e->diag.health & HEALTH_EVENT_REQUIRED) == HEALTH_EVENT_REQUIRED ? PU_JOIN_READY : PU_JOIN_SYNC);
@@ -220,14 +266,17 @@ static void send_beacon(mac_master_t *m)
     b.base.flags = m->m_tx_valid ? BEACON_TX_PREV_VALID : 0u;
     b.base.m_tx_prev = m->m_tx_last;
     b.base.cp_req = m->cp_left ? m->cp_id : 0u;
-    master_admission_schedule(&m->admission, &m->reg, board_millis(), &b, m->schedule);
-    if (m->m_tx_valid && m->reply_valid && m->reply_entry < MAX_NODES &&
-        m->reg.e[m->reply_entry].link_id == m->reply_link &&
-        b.base.slot[m->reply_entry].link_id == m->reply_link) {
-        b.base.flags |= BEACON_RX_PREV_VALID;
-        b.base.m_rx_prev = m->reply_rx; b.base.rx_entry = m->reply_entry;
+    /* Index replies before replacing the previous schedule. */
+    if (m->m_tx_valid) {
+        for (unsigned j = 0; j < MAX_NODES; j++) {
+            if (!m->reply_delta[j]) { continue; }
+            unsigned i = SLOT_ENTRY(m->schedule[j]);
+            if (m->reg.e[i].link_id == m->reply_link[j]) { b.base.rx_delta[j] = m->reply_delta[j]; }
+        }
     }
-    m->m_tx_valid = m->cycle_ready = m->reply_valid = 0;
+    master_admission_schedule(&m->admission, &m->reg, board_millis(), &b, m->schedule);
+    memset(m->reply_delta, 0, sizeof(m->reply_delta));
+    m->m_tx_valid = m->cycle_ready = 0;
     if (!beacon_channel_ready(m, deadline)) { radio_unlimit(); return; }
     uint8_t tx[WIRE_ADMISSION];
     int plen = (b.base.flags & BEACON_ADMISSION) ? (int)sizeof(b) : (int)sizeof(b.base);
@@ -303,6 +352,7 @@ int mac_master_step(mac_master_t *m)
             m->m_tx_last = m->cycle_tx = cap;
             m->m_tx_valid = m->cycle_ready = 1;
             m->slot_done = 0;
+            tighten_deadlines(m);
             m->retry.delay_ms = RADIO_BOOT_RETRY_MS;
             board_led_toggle();
         }
@@ -313,10 +363,11 @@ int mac_master_step(mac_master_t *m)
         receive_one(m);
         radio_unlimit();
     }
+    expire_reports(m);
     int sent = 0;
     if (capture_now64() >= m->next_beacon) {
         if (!radio_needs_reset()) { send_beacon(m); }
-        else { m->m_tx_valid = m->cycle_ready = m->reply_valid = 0; m->seq++; }
+        else { m->m_tx_valid = m->cycle_ready = 0; m->seq++; }
         m->next_beacon += BEACON_PERIOD_TICKS;
         if (m->next_beacon <= capture_now64()) { m->next_beacon = capture_now64() + BEACON_PERIOD_TICKS; }
         sent = 1;

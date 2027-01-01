@@ -55,6 +55,10 @@ export function timingHealth(report, { nodeId = report?.node_id, connected = tru
     }
     return result(issues[0][0], "bad", issues.map(([, reason]) => reason), syncAgeMs);
   }
+  if (!master && (!report.rx_id || report.rx_id === "00000000" ||
+      !(performance.now() < report.rx_deadline) || !(telemetryAgeMs(report, now) < report.rx_remaining_ms))) {
+    return result("UNKNOWN", "warn", [`${who} missed its scheduled report`], syncAgeMs);
+  }
   if (master && report.queue_depth >= MASTER_QUEUE_CAPACITY) return result("QUEUE FULL", "warn", ["Master queue full"]);
   return result(master && report.queue_depth > 0 ? `${report.queue_depth} QUEUED` : "OK", "good", [], syncAgeMs);
 }
@@ -72,7 +76,7 @@ export function pipelineHealth({ master, head, connected, now = Date.now() }) {
 
 // mappings: enabled [{ node_id, role }] with a required role; telemetry: { [node_id]: normalized
 // telemetry } (node "0" = master); masterFresh: USB link up and the master spoke recently.
-export function wirelessQuality({ mode, mappings, telemetry, masterFresh, connected = false, contract = { ok: true }, pipeline = { ok: true }, now = Date.now() }) {
+export function wirelessQuality({ mode, mappings, telemetry, masterFresh, connected = false, contract = { ok: true }, pipeline = { ok: true }, clock = null, now = Date.now() }) {
   const reasons = [];
   if (!masterFresh) reasons.push({ node_id: "0", reason: connected ? "No recent data from master" : "Master not connected" });
   else if (!contract.ok) reasons.push({ node_id: "0", reason: contract.reason });
@@ -86,9 +90,20 @@ export function wirelessQuality({ mode, mappings, telemetry, masterFresh, connec
     if (!mappings.some((row) => row.role === role)) reasons.push({ node_id: null, role, reason: `No ${role} sensor is mapped` });
   }
 
+  if (clock && telemetry?.["0"]?.master_boot_id !== clock.master_boot_id) {
+    reasons.push({ node_id: "0", reason: "Master session changed during Start" });
+  }
+  const matched = new Set();
   for (const mapping of mappings) {
     const node = String(mapping.node_id);
-    for (const reason of timingHealth(telemetry?.[node], { nodeId: node, now }).reasons) {
+    const report = telemetry?.[node];
+    const boundary = clock?.reports?.[node];
+    if (clock && (!boundary || report?.master_boot_id !== clock.master_boot_id ||
+        report.sensor_boot_id !== boundary.sensor_boot_id || matched.has(boundary.rx_id))) {
+      reasons.push({ node_id: node, role: mapping.role, reason: "Sensor report does not match the Start boundary" });
+    }
+    if (boundary) matched.add(boundary.rx_id);
+    for (const reason of timingHealth(report, { nodeId: node, now }).reasons) {
       reasons.push({ node_id: node, role: mapping.role, reason });
     }
   }

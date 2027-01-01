@@ -23,7 +23,7 @@ static_assert((SLOT_LATE_MS + TX_SETUP_MS + SLOT_GUARD_MS + LBT_LISTEN_MS) * 100
               LORA_TOA_US(WIRE_OFFER) <= SLOT_LEN_MS * 1000u, "an offer fits its slot");
 static_assert(LBT_LISTEN_MS < SLOT_OFFSET_MS, "the listen before slot 0 starts after the beacon");
 static_assert(SLOT_COUNT >= 2u && SLOT_COUNT <= 8u, "tx_slots holds every slot in 8 bits");
-static_assert(CHECKPOINT_PERIOD_BEACONS >= MAX_NODES, "one two-way reply per frame must serve every node");
+static_assert(MAX_NODES == SLOT_COUNT - 1u, "one possible reply per DATA slot");
 static_assert(LORA_SF >= 7 && LORA_SYMBOL_US < 16000u, "LORA_TOA_US covers SF7..SF12 without LDRO");
 
 void mac_sensor_init(mac_sensor_t *s, uint32_t my_id, uint8_t reset_reason)
@@ -68,7 +68,8 @@ static int data_entry(const beacon_pl_t *b, const uint8_t schedule[SLOT_COUNT], 
 {
     for (unsigned j = 0; j < SLOT_COUNT; j++) {
         unsigned i = SLOT_ENTRY(schedule[j]);
-        if (SLOT_ROLE(schedule[j]) == SLOT_ROLE_DATA && b->slot[i].node_id == id && b->slot[i].link_id == link) {
+        if (SLOT_ROLE(schedule[j]) == SLOT_ROLE_DATA && link && b->slot[i].link_id == link &&
+            (!(b->flags & BEACON_ADMISSION) || b->slot[i].node_id == id)) {
             return (int)i;
         }
     }
@@ -81,7 +82,7 @@ static void on_offer(mac_sensor_t *s, const uint8_t *buf, int n)
     if (j->phase == SENSOR_JOIN_IDLE) { return; }
     offer_pl_t p; sec_meta_t meta;
     if (sec_unseal(buf, n, &meta, &p, sizeof(p)) || meta.boot_id != j->master_boot ||
-        p.node_id != s->my_id || p.sensor_boot != sec_boot_id() || !p.link_id ||
+        p.node_id != s->my_id || p.sensor_boot != sec_boot_id() || !p.link_id || p.link_id > LINK_ID_MAX ||
         memcmp(p.ns, j->ns, 16) || meta.ctr <= j->offer_ctr) { return; }
     uint32_t floor = (uint32_t)p.beacon_ctr[0] | (uint32_t)p.beacon_ctr[1] << 8 | (uint32_t)p.beacon_ctr[2] << 16;
     if (!floor || floor >= meta.ctr || floor < j->beacon_floor) { return; }
@@ -111,7 +112,7 @@ static int beacon_schedule(const admission_beacon_t *b, uint8_t slots[SLOT_COUNT
     for (unsigned k = 0; k < SLOT_COUNT; k++) {
         unsigned role = SLOT_ROLE(slots[k]), i = SLOT_ENTRY(slots[k]);
         if (role != SLOT_ROLE_IDLE && role != SLOT_ROLE_REQUEST &&
-            (!b->base.slot[i].node_id || !b->base.slot[i].link_id)) { return 0; }
+            (!b->base.slot[i].link_id || ((b->base.flags & BEACON_ADMISSION) && !b->base.slot[i].node_id))) { return 0; }
     }
     return 1;
 }
@@ -130,8 +131,8 @@ static void activate_join(mac_sensor_t *s, int entry, uint32_t ctr)
     }
     s->master_boot_id = j->master_boot; s->link_id = j->link_id;
     memset(&s->roundtrip, 0, sizeof(s->roundtrip));
-    s->sync_report_pending = 0;
-    s->sync_refresh_rx = 0;
+    s->report_pending = 1;
+    s->health_sent = 0;
     memcpy(s->data_key, j->keys.data, 32);
     s->have_session = 1; s->entry = entry;
     memset(&s->from_master, 0, sizeof(s->from_master));
@@ -190,9 +191,7 @@ static void on_beacon(mac_sensor_t *s, const uint8_t *buf, int n)
     int plen = n == WIRE_ADMISSION ? sizeof(b) : sizeof(b.base);
     if (sec_unseal(buf, n, &meta, &b, plen) || meta.node_id != NODE_MASTER ||
         !!(b.base.flags & BEACON_ADMISSION) != (n == WIRE_ADMISSION) ||
-        b.base.flags & ~(BEACON_ADMISSION | BEACON_TX_PREV_VALID | BEACON_RX_PREV_VALID) || b.pending & ~0x1fu ||
-        ((b.base.flags & BEACON_RX_PREV_VALID) &&
-         (!(b.base.flags & BEACON_TX_PREV_VALID) || b.base.rx_entry >= MAX_NODES))) { return; }
+        b.base.flags & ~(BEACON_TX_PREV_VALID | BEACON_ADMISSION) || b.pending & ~0x1fu) { return; }
     uint8_t slots[SLOT_COUNT];
     if (!beacon_schedule(&b, slots)) { return; }
     int active = s->have_session && meta.boot_id == s->master_boot_id;
@@ -203,17 +202,14 @@ static void on_beacon(mac_sensor_t *s, const uint8_t *buf, int n)
         if (s->sync.have_prev && l_rx - s->sync.prev_lrx > 255u * BEACON_PERIOD_MS * TPM) { sync_clock_lost(&s->sync); }
         (void)sync_beacon(&s->sync, b.base.seq, l_rx, 1, b.base.flags & BEACON_TX_PREV_VALID, b.base.m_tx_prev,
                           !!(b.base.flags & BEACON_ADMISSION));
-        if (s->roundtrip.valid && b.base.flags & BEACON_RX_PREV_VALID &&
+        unsigned entry = s->roundtrip.entry, j = s->roundtrip.slot;
+        if (s->roundtrip.valid && (b.base.flags & BEACON_TX_PREV_VALID) &&
             l_rx > s->roundtrip.l_tx && l_rx - s->roundtrip.l_tx < 2u * BEACON_PERIOD_MS * TPM &&
-            b.base.seq == (uint8_t)(s->roundtrip.seq + 1u) && b.base.rx_entry == s->roundtrip.entry &&
-            s->roundtrip.link == s->link_id && b.base.slot[b.base.rx_entry].link_id == s->link_id &&
-            b.base.slot[b.base.rx_entry].node_id == s->my_id) {
-            if (sync_roundtrip(&s->sync, b.base.m_tx_prev, s->roundtrip.l_rx, s->roundtrip.l_tx, b.base.m_rx_prev)) {
-                if (s->roundtrip.report_after) {
-                    s->sync_refresh_rx = s->roundtrip.l_rx;
-                    s->sync_report_pending = 1;
-                }
-            }
+            b.base.seq == (uint8_t)(s->roundtrip.seq + 1u) &&
+            s->roundtrip.link == s->link_id && entry < MAX_NODES && j < MAX_NODES &&
+            b.base.slot[entry].link_id == s->link_id && b.base.rx_delta[j]) {
+            uint64_t rx = b.base.m_tx_prev + (SLOT_OFFSET_MS + j * SLOT_LEN_MS) * TPM + b.base.rx_delta[j] - 1u;
+            (void)sync_roundtrip(&s->sync, b.base.m_tx_prev, s->roundtrip.l_rx, s->roundtrip.l_tx, rx);
         }
         s->roundtrip.valid = 0;
         sq_resolve(&s->q, &s->sync, capture_now64());
@@ -229,6 +225,9 @@ static void on_beacon(mac_sensor_t *s, const uint8_t *buf, int n)
     s->hint = b; s->hint_boot = meta.boot_id; s->hint_ctr = meta.ctr; s->hint_rx = l_rx; s->hint_valid = 1;
     if (join_beacon(s, &b, &meta, slots, l_rx)) { active = 1; }
     if (active && s->entry >= 0) {
+        /* A missed beacon may have been a report frame. */
+        if (mac_report_due(b.base.seq, (unsigned)s->entry) ||
+            b.base.seq != (uint8_t)(s->cycle_seq + 1u)) { s->report_pending = 1; }
         sq_ack(&s->q, b.base.slot[s->entry].ack_seq);
         if (b.base.cp_req && b.base.cp_req != s->cp_answered) { s->cp_pending = b.base.cp_req; }
         sq_resolve(&s->q, &s->sync, capture_now64());
@@ -295,13 +294,11 @@ static void drain_captures(mac_sensor_t *s)
 /* On request or to announce: now. Periodic: last slot, else it would delay captures a beacon. */
 static int checkpoint_due(const mac_sensor_t *s)
 {
-    if (s->cp_pending || s->entry < 0 || !s->sync.cur.have) { return 1; }
-    if (s->tx_slots) { return 0; }
-    /* Five frames since our last non-report exchange, by beacon RxDone (not seq or anchor
-     * midpoint); half a frame of slack covers clock drift and beacon channel-access jitter. */
-    return !s->sync_refresh_rx ||
-           (s->cycle_rx > s->sync_refresh_rx && s->cycle_rx - s->sync_refresh_rx >=
-            (CHECKPOINT_PERIOD_BEACONS * BEACON_PERIOD_MS - BEACON_PERIOD_MS / 2u) * TPM);
+    uint8_t health = sync_health(&s->sync, capture_now64(), board_hfclk_xtal());
+    /* Periodic checkpoints wait for the last slot so captures can go first. */
+    return s->cp_pending || !s->sync.cur.have ||
+           (s->health_sent & ~health & HEALTH_EVENT_REQUIRED) ||
+           (s->report_pending && !s->tx_slots);
 }
 
 /* "Through now, the last capture is seq": only when nothing precedes it. */
@@ -360,21 +357,18 @@ static void slot_tx(mac_sensor_t *s)
     if (listen && radio_lbt_listen() != RADIO_LBT_QUIET) { radio_unlimit(); return; }
     drain_captures(s);
     uplink_pl_t *p = NULL;
-    int report_only = 0;
     uplink_pl_t probe = {.kind = UL_KIND_SYNC, .flags = EVENT_TIME_UNKNOWN, .master_boot_id = s->master_boot_id};
     if (role == SLOT_ROLE_DATA) {
         p = sq_packet(&s->q, s->master_boot_id);
         if (!p && checkpoint_due(s)) {
             p = make_checkpoint(s);
-            /* Held captures need a fresh two-way anchor to leave the FIFO; a probe
-             * carries no checkpoint or evidence, so its ACK cannot pass them. */
-            if (!p) { p = &probe; }
-        }
-        if (!p && s->sync_report_pending && !s->tx_slots) {
-            /* Publish a new anchor even while idle, in our last slot so later captures can
-             * use the earlier slots; its own two-way echo must not start a report loop. */
-            p = &probe;
-            report_only = 1;
+            /* A capture can arrive between drain_captures and the snapshot. */
+            if (!p && sq_idle(&s->q)) {
+                drain_captures(s);
+                p = sq_packet(&s->q, s->master_boot_id);
+            }
+            /* A probe refreshes sync without acknowledging held captures. */
+            if (!p && !sq_idle(&s->q)) { p = &probe; }
         }
         if (!p) { radio_unlimit(); return; }
     }
@@ -383,7 +377,7 @@ static void slot_tx(mac_sensor_t *s)
     if (role == SLOT_ROLE_DATA) {
         fill_diag(s, p);
         p->beacon_ctr = s->cycle_ctr;
-        n = sec_seal_uplink(s->data_key, tx, sizeof(tx), s->my_id, p, sizeof(*p), s->cycle_wire_len);
+        n = sec_seal_uplink(s->data_key, tx, sizeof(tx), s->my_id, (unsigned)s->entry, p, sizeof(*p), s->cycle_wire_len);
     } else if (role == SLOT_ROLE_REQUEST) {
         join_pl_t r = {.master_boot = s->join.master_boot}; memcpy(r.ns, s->join.ns, 16);
         n = sec_seal(tx, sizeof(tx), PKT_TYPE_JOIN, s->my_id, &r, sizeof(r));
@@ -399,7 +393,8 @@ static void slot_tx(mac_sensor_t *s)
             s->data_sent = 1;
             s->roundtrip.l_rx = s->cycle_rx; s->roundtrip.seq = s->cycle_seq;
             s->roundtrip.entry = (uint8_t)s->entry; s->roundtrip.link = s->link_id;
-            s->roundtrip.report_after = !report_only;
+            s->roundtrip.slot = (uint8_t)j;
+            s->health_sent = p->diag.health;
             s->roundtrip.pending = 1; s->roundtrip.valid = 0;
         }
         if (role == SLOT_ROLE_CONFIRM) { s->join.phase = SENSOR_JOIN_WAIT_ASSIGNMENT; }
@@ -429,8 +424,7 @@ static void invalidate_timing(mac_sensor_t *s, int recovered)
     sync_clock_lost(&s->join.sync);
     memset(&s->roundtrip, 0, sizeof(s->roundtrip));
     s->hint_rx = 0;
-    s->sync_refresh_rx = 0;
-    s->sync_report_pending = 0;
+    s->health_sent = 0;
     if (recovered) { s->tx_slots = 0; }
 }
 
@@ -457,7 +451,7 @@ void mac_sensor_step(mac_sensor_t *s)
         if (s->roundtrip.pending) {
             s->roundtrip.valid = done > 0 && have;
             if (s->roundtrip.valid) { s->roundtrip.l_tx = cap; }
-            if (done > 0) { s->sync_report_pending = 0; }
+            s->report_pending = done <= 0;
             s->roundtrip.pending = 0;
         }
     }

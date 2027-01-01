@@ -29,10 +29,9 @@ typedef struct {
     master_admission_t admission;
     uint64_t cycle_tx;
     uint32_t beacon_ctr;
-    uint64_t reply_rx;
-    uint32_t reply_link;
-    uint16_t reply_age_ms;
-    uint8_t cycle_seq, cycle_wire_len, reply_entry, reply_valid;
+    uint32_t last_rx_id;   /* unique per master session */
+    uint32_t reply_delta[MAX_NODES], reply_link[MAX_NODES];
+    uint8_t cycle_seq, cycle_wire_len;
     master_tx_state_t tx_state;
     uint8_t schedule[SLOT_COUNT], cycle_ready, slot_done;
 } mac_master_t;

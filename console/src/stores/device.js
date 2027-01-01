@@ -247,13 +247,22 @@ export const useDeviceStore = defineStore("device", () => {
       case "E":
         await handleEventLine(msg.raw, now);
         break;
-      case "T":
+      case "T": {
         if (msg.masterBootId == null) break;
+        // The next D in the same USB read can replace telemetry before eventChain runs.
+        const reports = {};
+        for (const t of Object.values(telemetry)) {
+          if (t.node_id !== NODE_MASTER && t.master_boot_id === msg.masterBootId && t.sensor_boot_id != null &&
+              msg.rxIds.includes(t.rx_id) && timingHealth(t, { now }).ok) {
+            reports[t.node_id] = { rx_id: t.rx_id, sensor_boot_id: t.sensor_boot_id };
+          }
+        }
         await inEventOrder(() => {
-          setMasterBoot(msg.masterBootId);
-          clock.accept({ request_id: msg.requestId, master_tick: msg.masterTick, master_boot_id: msg.masterBootId });
+          if (clock.accept({ request_id: msg.requestId, master_tick: msg.masterTick,
+            master_boot_id: msg.masterBootId, reports })) setMasterBoot(msg.masterBootId);
         });
         break;
+      }
       case "P":
         await inEventOrder(() => onPps(msg.pps, now, raw));
         break;
@@ -288,6 +297,13 @@ export const useDeviceStore = defineStore("device", () => {
       const previous = telemetry[t.node_id];
       const sameClockSession = t.sensor_boot_id != null && t.master_boot_id != null &&
         previous?.sensor_boot_id === t.sensor_boot_id && previous?.master_boot_id === t.master_boot_id;
+      // A repeated D cannot extend a deadline or restore a revoked rx_id.
+      const high = previous?.master_boot_id === t.master_boot_id ? previous.rx_high : null;
+      if (high && t.rx_id !== "00000000" && t.rx_id <= high) {
+        if (!sameClockSession || t.rx_id !== previous.rx_id) return;
+        t.rx_deadline = Math.min(previous.rx_deadline, t.rx_deadline);
+      }
+      t.rx_high = t.rx_id === "00000000" ? high : t.rx_id;
       // Sync convergence survives USB reconnects and reauthentication, not either board rebooting.
       t.sync_established = (sameClockSession && previous.sync_established === true) || timingHealth(t, { now }).ok;
     }
@@ -677,6 +693,7 @@ export const useDeviceStore = defineStore("device", () => {
   function discardRecords() {
     resetSession();
     deviceLog.resetMemory();
+    ppsLog.resetMemory();
     logEntries.value = [];
     radioHistory.clear();
     radioReports.clear();

@@ -3,16 +3,23 @@ import { put, getAll, removeByIndex } from "./idb";
 import * as eventLog from "./eventLog";
 import { PPS_RETENTION_MS } from "./constants";
 
+let unsaved = [];
+export function resetMemory() { unsaved = []; }
+export function memoryEdges() { return unsaved; }
+
 export async function saveEdge(edge) {
   const db = eventLog.getDb();
-  if (!db) return false;
-  try {
-    await put(db, eventLog.STORE_PPS, edge);
-    return true;
-  } catch (error) {
-    eventLog.reportWriteFailure(error);
-    return false;
+  if (db) {
+    try {
+      await put(db, eventLog.STORE_PPS, edge);
+      return true;
+    } catch (error) {
+      eventLog.reportWriteFailure(error);
+    }
   }
+  // The live PPS timeline resets on each master boot.
+  unsaved.push(edge);
+  return false;
 }
 
 // Edges of one master boot, sorted by tick.

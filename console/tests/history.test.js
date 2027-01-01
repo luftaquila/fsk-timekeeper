@@ -107,6 +107,17 @@ describe("history rows and exports", () => {
     assert.equal(history.rows[0].masterBootId, current.masterBootId);
   });
 
+  it("distinguishes a memory-only download when storage cannot be read", async () => {
+    const history = useHistoryStore();
+    vi.stubGlobal("indexedDB", undefined);
+    try {
+      assert.equal((await history.exportJson()).partial, true);
+      const [blob, name] = downloadBlob.mock.calls.at(-1);
+      assert.match(name, /^fsk-timekeeper-partial-/);
+      assert.equal(JSON.parse(await blob.text()).partial, true);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("lists only runs past a decided result or with a classification", async () => {
     const history = useHistoryStore();
     for (const mode of ["sprint", "laps"]) {
@@ -199,7 +210,7 @@ describe("history rows and exports", () => {
     assert.match(jsonName, /\.json$/);
     const json = JSON.parse(await jsonBlob.text());
     assert.deepEqual(json.History, snapshot.History);
-    assert.equal(json.version, 2);
+    assert.equal(json.version, 4);
     assert.equal(json.recovery.runs.length, 4);
     assert.equal(json.recovery.runs.find(r => r.runId === "sprint").masterBootId, "18446744073709551615");
     await history.exportExcel();

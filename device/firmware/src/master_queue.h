@@ -20,7 +20,15 @@ typedef struct {
 } mq_item_t;
 
 typedef struct {
-    mq_item_t item[MASTER_EVENT_QUEUE_LEN];
+    uint64_t sensor_boot_id;
+    uint32_t node_id, hseq; /* node_id 0 = timebase end */
+    float rssi, snr;
+    uplink_pl_t u;
+} mq_record_t;
+
+typedef struct {
+    mq_record_t item[MASTER_EVENT_QUEUE_LEN];
+    mq_item_t cache;         /* formatted head, hseq 0 if empty */
     unsigned head, count;
     uint32_t next_hseq;      /* 1.. per boot */
     uint16_t overflow;       /* records refused while full (backpressure) */
@@ -28,6 +36,7 @@ typedef struct {
 } mq_t;
 
 void mq_init(mq_t *q);
+const mq_item_t *mq_head(mq_t *q);
 int mq_full(const mq_t *q);
 unsigned mq_depth(const mq_t *q);
 

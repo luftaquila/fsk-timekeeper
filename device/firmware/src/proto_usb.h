@@ -1,4 +1,4 @@
-/* Master <-> PC USB-CDC line protocol v7: newline-delimited ASCII, first token = line type.
+/* Master <-> PC USB-CDC line protocol v8: newline-delimited ASCII, first token = line type.
  * Node "0" = master, sensors = 8 upper-case hex. crc = CRC-32/IEEE as 8 upper-case hex over the
  * text before " <crc>". Lines are built without printf (newlib-nano has no %f / %llu), so 64-bit
  * ticks stay exact.
@@ -19,9 +19,11 @@
  *       <XTAL|RC> <sync_age_ms> <capture_overflow> <fifo_drop> <queue_depth> <queue_overflow>
  *       <err_flags> <ver_drop> <tx_drop> <reset_reason> <sensor_boot_id> <master_boot_id>
  *       <recovery_count> <recovery_failures> <recovery_reason> <recovery_result> <diag_valid>
+ *       <rx_id8hex> <rx_remaining_ms>
  *       D recovery fields are master-only; sensors send four zeroes (history comes in E K).
  *       diag_valid=0: no diagnostic uplink on this connection yet, clock/health unknown.
- *     T <32-hex token> <tick> <master_boot_id>
+ *       rx_id=0: no current in-slot reception.
+ *     T <32-hex token> <tick> <master_boot_id> <rx_id8hex x 5>
  *     P <pps_tick> <utc_s> <ppb> <pps_valid> <fix> <sats> <span_s> <seg> <n>
  *       One line per captured edge, never replayed; seg gates calibration (ppb/span_s may be a
  *       display-only estimate).
@@ -48,7 +50,7 @@
 extern "C" {
 #endif
 
-#define PU_USB_PROTO 7u
+#define PU_USB_PROTO 8u
 
 /* Reset reason byte (I line, D line, sensor diagnostics). 0 = power-on/brown-out. */
 #define RESET_PIN    0x01u
@@ -97,6 +99,7 @@ typedef struct {
     int      provisioned;
     uint8_t  health;           /* HEALTH_* bits */
     uint8_t  diag_valid;       /* received/observed, independent of the health result */
+    uint32_t rx_id, rx_remaining_ms;
     uint16_t sync_age_ms;
     uint16_t capture_overflow;
     uint16_t fifo_drop;
@@ -117,7 +120,7 @@ void pu_emit_identity(uint32_t devid_hi, uint32_t devid_lo, int is_master, uint8
                       const radio_cfg_t *radio);
 void pu_emit_heartbeat(uint64_t now_tick, uint32_t uptime_ms, uint8_t beacon_seq, int nseen);
 int pu_emit_diag(const pu_diag_t *d);
-void pu_emit_clock(const char *token, uint64_t tick, uint64_t master_boot_id);
+void pu_emit_clock(const char *token, uint64_t tick, uint64_t master_boot_id, const uint32_t ids[MAX_NODES]);
 void pu_emit_pps(uint64_t pps_tick, uint32_t utc_s, int32_t ppb, int pps_valid, uint8_t fix,
                  uint8_t sats, uint8_t span_s, uint32_t seg, uint32_t n);
 void pu_emit_ack(const char *cmd);

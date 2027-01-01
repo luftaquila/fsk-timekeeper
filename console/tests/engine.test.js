@@ -133,6 +133,14 @@ describe("createRun", () => {
     assert.equal(start(sprintLog(), "sprint", SPRINT, { debounceMs: 2.5 }).debounceMs, 300);
   });
 
+  it("checks the age of the measurement even when USB just delivered the checkpoint", () => {
+    const log = makeLog();
+    log.checkpoint("A", -12001);
+    assert.throws(() => start(log, "laps", LAPS), /Capture Confirmation Missing/);
+    log.checkpoint("A", -12000);
+    assert.ok(start(log, "laps", LAPS).armed);
+  });
+
   it("refuses to start without a fresh healthy checkpoint from the current boot", () => {
     const log = makeLog();
     assert.throws(() => start(log, "sprint", SPRINT), (e) => e instanceof EngineError && e.code === "checkpoint" && e.node === "A");

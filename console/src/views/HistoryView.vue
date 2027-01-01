@@ -63,7 +63,9 @@ async function exportFile(format) {
   exporting.value = true;
   try {
     if (format === "excel") await history.exportExcel(filter.value || null);
-    else await history.exportJson();
+    else if ((await history.exportJson()).partial) {
+      notyf.error("Storage unavailable. The partial backup contains only in-memory data and cannot be restored.");
+    }
   } catch (error) {
     notyf.error(error.message || "Export failed");
   } finally {

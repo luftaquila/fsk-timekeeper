@@ -1,9 +1,10 @@
 /* Evidence rows: IndexedDB `events` store + in-memory mirror for the engine. An E line's rows
  * commit in one transaction before its ack (the master re-sends until then). Without IndexedDB,
  * or after a write failure, rows stay in memory: stalling the master queue would be worse. */
-import { openDb, transaction, request, done, addAll, getAll, count, removeRange } from "./idb";
+import { openDb, transaction, request, done, addAll, getAll, count } from "./idb";
 import { rowKey, lineKey } from "./protocol";
 import * as runLog from "./runLog";
+import { enqueue } from "./storageQueue";
 
 export const DB_NAME = "fsk-timekeeper";
 export const DB_VERSION = 4;
@@ -12,6 +13,7 @@ export const STORE_PPS = "pps";
 export const STORE_LOG = "log";
 export const STORE_QUARANTINE = "quarantine";
 export const RETENTION = 100000;
+const RETENTION_MS = 24 * 3600 * 1000;
 const MEMORY_WINDOW = 20000;
 const PRUNE_EVERY = 500;
 const ROW_INDEX = ["master_boot_id", "node_id", "sensor_boot_id", "kind", "capture_seq", "master_tick"];
@@ -264,9 +266,12 @@ export function ingestQuarantine({ raw, reason, node, hseq, masterBootId }, rece
   });
 }
 
+export function memoryQuarantine() {
+  return rows.filter((row) => row.kind === "quarantine").map((row) => ({ line: lineKey(row.master_boot_id, row.hseq), masterBootId: row.master_boot_id, hseq: row.hseq, raw: row.raw, reason: row.reason, node_id: row.node_id === "*" ? null : row.node_id, at: row.received_at }));
+}
+
 export async function listQuarantine() {
-  if (!db) return rows.filter((row) => row.kind === "quarantine").map((row) => ({ line: lineKey(row.master_boot_id, row.hseq), masterBootId: row.master_boot_id, hseq: row.hseq, raw: row.raw, reason: row.reason, node_id: row.node_id === "*" ? null : row.node_id, at: row.received_at }));
-  return getAll(db, STORE_QUARANTINE);
+  return db ? getAll(db, STORE_QUARANTINE) : memoryQuarantine();
 }
 
 let protectSeq = Infinity;
@@ -276,6 +281,7 @@ export function protect(seq) {
 }
 
 function pruneMemory() {
+  if (!db) return; // memory-only evidence has no other copy
   const keepFrom = Math.min(protectSeq, lastSeq - MEMORY_WINDOW);
   if (rows.length <= MEMORY_WINDOW || rows[0].seq >= keepFrom) return;
   const drop = since(keepFrom).length;
@@ -287,15 +293,55 @@ function pruneMemory() {
   }
 }
 
-// Durable retention: keep the newest RETENTION rows, never below protectSeq.
-export async function pruneStore() {
-  if (!db) return 0;
-  const total = await count(db, STORE_EVENTS);
-  if (total <= RETENTION) return 0;
-  const cutoff = Math.min(protectSeq, lastSeq - RETENTION);
-  if (!(cutoff > 0)) return 0;
-  await removeRange(db, STORE_EVENTS, IDBKeyRange.upperBound(cutoff, true));
-  return total - RETENTION;
+// START checkpoints can precede the run's cursor or imported evidence list.
+function protectedRows() {
+  const refs = new Set();
+  const windows = [];
+  for (const run of runLog.list()) {
+    for (const node of Object.values(run.nodes)) if (node.cpSeq) refs.add(node.cpSeq);
+    if (run.evidenceSeqs) {
+      for (const seq of run.evidenceSeqs) refs.add(seq);
+    } else {
+      windows.push([run.cursor, run.closed ? run.throughSeq ?? Infinity : Infinity]);
+    }
+  }
+  windows.sort((a, b) => a[0] - b[0]);
+  let i = 0;
+  return seq => {
+    while (i < windows.length && windows[i][1] < seq) i++;
+    return seq > protectSeq || refs.has(seq) || (i < windows.length && windows[i][0] < seq);
+  };
+}
+
+// A restore can add references to rows on any later page.
+export function pruneStore(now = Date.now(), minimumRows = RETENTION) {
+  return enqueue(() => pruneEvents(now, minimumRows));
+}
+
+async function pruneEvents(now, minimumRows) {
+  const storage = db;
+  if (!storage) return 0;
+  let surplus = await count(storage, STORE_EVENTS) - minimumRows;
+  if (surplus <= 0) return 0;
+  const protectedSeq = protectedRows();
+  let after = 0, removed = 0;
+  while (surplus > 0 && storage === db) {
+    const tx = transaction(storage, STORE_EVENTS, "readwrite");
+    const finished = done(tx);
+    const store = tx.objectStore(STORE_EVENTS);
+    const page = await request(store.getAll(IDBKeyRange.lowerBound(after, true), Math.min(2048, surplus)));
+    for (const row of page) {
+      after = row.seq;
+      if (row.received_at < now - RETENTION_MS && !protectedSeq(after)) {
+        store.delete(after);
+        removed++;
+      }
+    }
+    await finished;
+    if (!page.length) break;
+    surplus -= page.length;
+  }
+  return removed;
 }
 
 export function close() {

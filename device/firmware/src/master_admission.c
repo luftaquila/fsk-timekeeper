@@ -50,6 +50,7 @@ static admission_result_t on_join(master_admission_t *a, registry_t *r, const ui
     }
     if (slot < 0) { return ADMISSION_FULL; }
     if (a->pending[slot].phase != ADMISSION_EMPTY) { return ADMISSION_IGNORED; }
+    if (a->next_link >= LINK_ID_MAX) { return ADMISSION_FULL; }
     join_pending_t candidate = {0};
     if (!sec_challenge(candidate.nm)) { return ADMISSION_IGNORED; }
     candidate.id = meta.node_id; candidate.sensor_boot = meta.boot_id;
@@ -100,6 +101,7 @@ static admission_result_t on_confirm(master_admission_t *a, registry_t *r, const
         e->diag.health = 0;
         e->diag.sync_age_ms = UINT16_MAX;
         e->diag_valid = 0;
+        e->rx_id = 0; e->report_deadline = 0;
         memcpy(e->data_key, p->keys.data, 32);
         memset(&e->rx, 0, sizeof(e->rx));
         memset(p, 0, sizeof(*p));

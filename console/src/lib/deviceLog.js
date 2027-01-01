@@ -8,8 +8,10 @@ import { logCode } from "./deviceLogFormat";
 
 let memory = [];
 let memoryId = 0;
+let cleared = false;
 
-export function resetMemory() { memory = []; memoryId = 0; }
+export function resetMemory() { memory = []; memoryId = 0; cleared = false; }
+export function withMemory(stored) { return cleared ? memory.slice() : [...stored, ...memory]; }
 
 export async function addEntry(entry) {
   const row = { ...entry, code: logCode(entry.code) };
@@ -46,6 +48,7 @@ export async function clearEntries() {
   memory = [];
   const db = eventLog.getDb();
   if (db) await clear(db, eventLog.STORE_LOG);
+  else cleared = true;
 }
 
 export async function pruneEntries(now = Date.now()) {

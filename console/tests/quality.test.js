@@ -14,6 +14,7 @@ function healthy(node, extra = {}) {
     skew_ppm: 12,
     provisioned: 1,
     diag_valid: 1,
+    rx_id: "00000001", rx_deadline: performance.now() + 2000, rx_remaining_ms: 2000,
     sync_valid: 1,
     skew_valid: 1,
     clock_source: "xtal",
@@ -133,8 +134,8 @@ describe("wirelessQuality", () => {
 
 describe("pipelineHealth", () => {
   it("refuses a nearly full host queue and an event that keeps coming back", () => {
-    assert.equal(pipelineHealth({ master: { queue_depth: 12 }, connected: true, now: NOW }).ok, true);
-    assert.match(pipelineHealth({ master: { queue_depth: 13 }, connected: true, now: NOW }).reason, /nearly full \(13\/16\)/);
+    assert.equal(pipelineHealth({ master: { queue_depth: 30 }, connected: true, now: NOW }).ok, true);
+    assert.match(pipelineHealth({ master: { queue_depth: 31 }, connected: true, now: NOW }).reason, /nearly full \(31\/40\)/);
     const head = { hseq: 7, firstSeenAt: NOW - 5001, lastSeenAt: NOW - 100 };
     assert.match(pipelineHealth({ master: null, head, connected: true, now: NOW }).reason, /#7/);
     assert.equal(pipelineHealth({ head: { ...head, lastSeenAt: NOW - 3000 }, connected: true, now: NOW }).ok, true); // acked long ago

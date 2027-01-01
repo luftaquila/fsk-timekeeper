@@ -307,10 +307,14 @@ static void master_command(pu_cmd_t cmd, int st, uint32_t now, uint8_t idle_seq)
     case PU_CMD_EVENT_ACK:
         (void)mq_ack(&g_queue, pu_ack_hseq(), pu_ack_boot(), pu_ack_crc());
         break;
-    case PU_CMD_CLOCK:
+    case PU_CMD_CLOCK: {
         if (!ready) { pu_emit_err("clock"); break; }
-        pu_emit_clock(pu_clock_token(), capture_now64(), sec_boot_id());
+        uint64_t tick = capture_now64();
+        uint32_t ids[MAX_NODES];
+        for (unsigned i = 0; i < MAX_NODES; i++) { ids[i] = reg_receipt(&g_mac.reg.e[i], tick); }
+        pu_emit_clock(pu_clock_token(), tick, sec_boot_id(), ids);
         break;
+    }
     case PU_CMD_CHECKPOINT:
         if (!ready) { pu_emit_err("clock"); break; } /* no beacons without a timebase */
         mac_master_checkpoint(&g_mac);
@@ -357,7 +361,7 @@ static void run_master(int st)
             if ((uint32_t)(now - last) >= 1000u) {
                 last = now;
                 pu_emit_heartbeat(0, now, idle_seq++, 0);
-                if ((uint8_t)(idle_seq % CHECKPOINT_PERIOD_BEACONS) == 0u) { emit_self(0); }
+                if ((uint8_t)(idle_seq % (SENSOR_STATUS_PERIOD_MS / BEACON_PERIOD_MS)) == 0u) { emit_self(0); }
             }
             continue;
         }
@@ -372,7 +376,7 @@ static void run_master(int st)
             int ready = sec_ready() && !radio_needs_reset();
             pu_emit_heartbeat(ready ? capture_now64() : 0, now, sent, (int)reg_count(&g_mac.reg));
             mac_master_report(&g_mac, 1);
-            if ((uint8_t)(g_mac.seq % CHECKPOINT_PERIOD_BEACONS) == 0u) { emit_self(1); }
+            if ((uint8_t)(g_mac.seq % (SENSOR_STATUS_PERIOD_MS / BEACON_PERIOD_MS)) == 0u) { emit_self(1); }
         }
     }
 }

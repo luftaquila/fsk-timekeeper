@@ -1,15 +1,15 @@
-/* Development fake of the FSK-WL master (USB line protocol v7), same interface as serial.js:
+/* Development fake of the FSK-WL master (USB line protocol v8), same interface as serial.js:
  *   records (captures, losses, checkpoints) reach the master queue one slot after they are made,
  *     up to 5 consecutive captures per E line
- *   queue of 16 lines; the head is re-sent every 100 ms until an exact `C <hseq> <boot> <crc>`
+ *   queue of 40 lines; the head is re-sent every 100 ms until an exact `C <hseq> <boot> <crc>`
  *   `H` every second, `D 0` every 5 s, a sensor `D` with every uplink and every 5 s
- *   a checkpoint per idle sensor every 5 s and one beacon after `CP`; one `P` per PPS edge (seg/n)
+ *   a checkpoint per idle sensor every 2 s and one beacon after `CP`; one `P` per PPS edge (seg/n)
  * Scenario helpers inject the rest. */
 import { crc32Hex } from "../lib/crc32";
-import { USB_PROTO_VERSION, RADIO_PROTO_VERSION, bootIdText, isRadioConfig } from "../lib/protocol";
+import { MASTER_QUEUE_CAPACITY, USB_PROTO_VERSION, RADIO_PROTO_VERSION, bootIdText, isRadioConfig } from "../lib/protocol";
 
 const TICKS_PER_MS = 16000n;
-const QUEUE_LEN = 16;
+const QUEUE_LEN = MASTER_QUEUE_CAPACITY;
 const RETRY_MS = 100;
 const SLOT_POLL_MS = 20;
 const BEACON_MS = 1000;
@@ -37,6 +37,7 @@ export function createFakeTransport({ onLine, onDisconnect }) {
   let radioKey = "0123456789abcdef".repeat(4); // simulator key only
   let radio = { freqKhz: 922900, powerDbm: 12, lbt: 1 };
   let open = false;
+  let receipt = 0;
   let queue = []; // { hseq, mboot, crc, line }
   let timers = [];
   let queueOverflow = 0;
@@ -80,6 +81,7 @@ export function createFakeTransport({ onLine, onDisconnect }) {
         records: [], // { kind, seq, endSeq, tick, endTick, flags, due }
         lastTick: null,
         lastUplinkAt: Date.now(),
+        rxId: "00000000", phase: sensors.size % 2,
         rssi: -60 - Math.random() * 30,
         snr: 6 + Math.random() * 6,
         batt: 3900 + Math.round(Math.random() * 250),
@@ -152,6 +154,7 @@ export function createFakeTransport({ onLine, onDisconnect }) {
     s.records.splice(0, count);
     s.evSeq++;
     s.lastUplinkAt = Date.now();
+    s.rxId = (++receipt).toString(16).padStart(8, "0").toUpperCase();
     emit(diagLine(node, s));
   }
 
@@ -161,14 +164,18 @@ export function createFakeTransport({ onLine, onDisconnect }) {
   }
 
   // ---- lines ------------------------------------------------------------------
+  function remaining(s) {
+    return s.rxId === "00000000" ? 0 : Math.max(0, s.lastUplinkAt + 2700 - Date.now());
+  }
   function diagLine(node, s) {
+    const left = remaining(s);
     const age = Date.now() - s.lastUplinkAt;
     const state = age <= 12000 ? "OK" : age <= 17000 ? "STALE" : "LOST";
-    return `D ${node} ${state} 12 0 0 ${age} ${fmt(s.rssi)} ${fmt(s.snr)} 22 312 ${s.batt} 0 1 1 1 XTAL ${400 + Math.round(Math.random() * 600)} 0 0 0 0 ${s.errFlags ?? 0} 0 0 0 ${s.boot} ${masterBoot} 0 0 0 0 1`;
+    return `D ${node} ${state} 12 0 0 ${age} ${fmt(s.rssi)} ${fmt(s.snr)} 22 312 ${s.batt} 0 1 1 1 XTAL ${400 + Math.round(Math.random() * 600)} 0 0 0 0 ${s.errFlags ?? 0} 0 0 0 ${s.boot} ${masterBoot} 0 0 0 0 1 ${left ? s.rxId : "00000000"} ${left}`;
   }
   function masterDiag() {
     const depth = queueDepthOverride ?? queue.length;
-    return `D 0 OK 0 0 0 0 0.00 0.00 0 305 4980 0 ${provisioned ? 1 : 0} 1 1 XTAL 0 0 0 ${depth} ${queueOverflow} ${errFlags} ${verDrop} ${txDrop} 0 0 ${masterBoot} 0 0 0 0 1`;
+    return `D 0 OK 0 0 0 0 0.00 0.00 0 305 4980 0 ${provisioned ? 1 : 0} 1 1 XTAL 0 0 0 ${depth} ${queueOverflow} ${errFlags} ${verDrop} ${txDrop} 0 0 ${masterBoot} 0 0 0 0 1 00000000 0`;
   }
   function identity() {
     return `I FSK-WL ${proto.usb} v1.0.0 ${devid} ${role} ${proto.radio} ${radio.freqKhz} 7 250.00 ${proto.ticks} 0 ${radio.powerDbm} ${radio.lbt}`;
@@ -267,7 +274,7 @@ export function createFakeTransport({ onLine, onDisconnect }) {
     queue = [];
     hseq = 0;
     masterClockFaulted = false;
-    for (const s of sensors.values()) s.records = [];
+    for (const s of sensors.values()) { s.records = []; s.rxId = "00000000"; }
     pps.anchorTick = 0n;
     pps.k = 0;
     pps.seg = 1;
@@ -321,7 +328,11 @@ export function createFakeTransport({ onLine, onDisconnect }) {
         break;
       }
       case "T":
-        if (/^[0-9a-f]{32}$/.test(t[1] || "") && !masterClockFaulted) emit(`T ${t[1]} ${nowTick()} ${masterBoot}`);
+        if (/^[0-9a-f]{32}$/.test(t[1] || "") && !masterClockFaulted) {
+          const ids = [...sensors.values()].slice(0, 5).map(s => remaining(s) ? s.rxId : "00000000");
+          while (ids.length < 5) ids.push("00000000");
+          emit(`T ${t[1]} ${nowTick()} ${masterBoot} ${ids.join(" ")}`);
+        }
         else emit("X clock");
         break;
       case "C": {
@@ -352,6 +363,9 @@ export function createFakeTransport({ onLine, onDisconnect }) {
     timers.push(
       setInterval(() => {
         beaconSeq++;
+        for (const [node, s] of sensors) {
+          if (periodicCheckpoints && !s.records.length && s.phase === beaconSeq % 2) checkpoint(node);
+        }
         emit(heartbeat());
         if (beaconSeq % 5 === 0) emit(masterDiag());
         if (!provisioned && beaconSeq % 5 === 0) emit("X noprov");
@@ -361,7 +375,6 @@ export function createFakeTransport({ onLine, onDisconnect }) {
       setInterval(() => {
         for (const [node, s] of sensors) {
           emit(diagLine(node, s));
-          if (periodicCheckpoints && !s.records.length) checkpoint(node);
         }
       }, STATUS_MS),
     );

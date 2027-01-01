@@ -47,8 +47,7 @@ function uuid() {
 const healthyCheckpoint = (row) =>
   row?.kind === "checkpoint" && (row.flags & FLAG_HEALTHY) === FLAG_HEALTHY && !(row.flags & FLAG_TIME_UNKNOWN);
 
-// START. Every mapped sensor needs a healthy checkpoint of its current boot, received within
-// statusMaxAgeMs, at or before the boundary tick; the evidence window opens at the oldest one.
+// START checks checkpoint age at capture and receipt. Evidence starts at the oldest checkpoint.
 export function createRun({
   mode,
   note = "",
@@ -72,7 +71,11 @@ export function createRun({
     const node = String(mapping.node_id);
     const checkpoint = findCheckpoint(node, clock.master_boot_id, clock.master_tick);
     const currentBoot = currentSensorBoot(node);
-    if (!healthyCheckpoint(checkpoint) || (currentBoot != null && checkpoint.sensor_boot_id !== currentBoot) || now - checkpoint.received_at > statusMaxAgeMs) {
+    const ageTicks = checkpoint?.master_tick == null ? -1n : BigInt(clock.master_tick) - BigInt(checkpoint.master_tick);
+    if (!healthyCheckpoint(checkpoint) || currentBoot == null || checkpoint.sensor_boot_id !== currentBoot ||
+        checkpoint.master_boot_id !== clock.master_boot_id || !Number.isFinite(checkpoint.received_at) ||
+        now - checkpoint.received_at > statusMaxAgeMs || ageTicks < 0n ||
+        ageTicks > BigInt(statusMaxAgeMs) * MASTER_TICKS_PER_MS) {
       throw new EngineError("checkpoint", `Sensor ${node}: Capture Confirmation Missing`, node);
     }
     nodes[node] = { boot: checkpoint.sensor_boot_id, seq: checkpoint.capture_seq, role: mapping.role, cpSeq: checkpoint.seq };
