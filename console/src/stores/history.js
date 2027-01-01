@@ -123,16 +123,18 @@ export const useHistoryStore = defineStore("history", () => {
     await flush();
     await eventLog.flush();
     const recovery = await backup.snapshot(useDeviceStore().ppsEdges);
-    return backup.packBlob(exportData(null, recordsOf(recovery.runs)).History, recovery);
+    const blob = await backup.packBlob(exportData(null, recordsOf(recovery.runs)).History, recovery);
+    return { blob, partial: !!recovery.partial };
   }
 
   async function recoveryJson() {
-    return (await recoveryBlob()).text();
+    return (await recoveryBlob()).blob.text();
   }
 
   async function exportJson() {
-    const blob = await recoveryBlob();
-    downloadBlob(blob, `fsk-timekeeper-all-${timestampSlug()}.json`);
+    const { blob, partial } = await recoveryBlob();
+    downloadBlob(blob, `fsk-timekeeper-${partial ? "partial" : "all"}-${timestampSlug()}.json`);
+    return { partial };
   }
 
   async function importJson(file) {

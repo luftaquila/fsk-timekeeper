@@ -23,6 +23,20 @@ export function openDb(name, version, upgrade) {
   });
 }
 
+// Backup must never create or upgrade a database after a write failure.
+export function openExisting(name, version) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(name);
+    req.onupgradeneeded = () => req.transaction.abort();
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      if (req.result.version === version) return resolve(req.result);
+      req.result.close();
+      reject(new Error("Unexpected database version."));
+    };
+  });
+}
+
 // The one place transactions are opened.
 export function transaction(db, stores, mode = "readonly") {
   return mode === "readwrite" ? db.transaction(stores, mode, STRICT) : db.transaction(stores, mode);

@@ -32,6 +32,8 @@ const { useSettingsStore } = await import("../src/stores/settings.js");
 const { useTimingStore } = await import("../src/stores/timing.js");
 const { useHistoryStore } = await import("../src/stores/history.js");
 const runLog = await import("../src/lib/runLog.js");
+const deviceLog = await import("../src/lib/deviceLog.js");
+const ppsLog = await import("../src/lib/ppsLog.js");
 const backup = await import("../src/lib/backup.js");
 const { addAll, getAll, put } = await import("../src/lib/idb.js");
 const { RADIO_PROTO_VERSION, USB_PROTO_VERSION, parseEventLine } = await import("../src/lib/protocol.js");
@@ -55,6 +57,8 @@ async function boot({ keepStorage = false } = {}) {
   await eventLog.flush();
   await runLog.flush();
   eventLog._reset();
+  deviceLog.resetMemory();
+  ppsLog.resetMemory();
   if (!keepStorage) {
     localStorage.clear();
     await new Promise((resolve, reject) => {
@@ -397,7 +401,7 @@ it("preserves exact evidence membership and source order across partial overlap,
       await eventLog.ingestLine({rows:[row],masterBootId:"500",hseq:n},1);
     }
     const run=reviewedRun("membership",{cursor:1,throughSeq:3,nodes:{ABCDEF01:{cpSeq:1}}});
-    const data={runs:[run],events:[1,2,3].map(reviewedEvent),pps:[],quarantine:[],log:[]};
+    const data={runs:[run],events:[{...reviewedEvent(1),kind:"checkpoint"},reviewedEvent(2),reviewedEvent(3)],pps:[],quarantine:[],log:[]};
     const text=await backup.pack([],data);
     await history.importJson(recoveryFile(text));
     const assertMembers=async()=>{
@@ -512,6 +516,69 @@ it("retains data and releases the deletion lock when clearing fails", async () =
   assert.ok((await getAll(eventLog.getDb(), runLog.STORE_RUNS)).some((r) => r.runId === id));
 });
 
+
+it("backs up evicted evidence and unsaved data after a write failure", { timeout: 45000 }, async () => {
+  const { history } = await boot();
+  const events = Array.from({ length: 20500 }, (_, i) => ({ ...reviewedEvent(i + 1), kind: "checkpoint" }));
+  await backup.merge({ runs: [], events, pps: [], quarantine: [], log: [] });
+  assert.equal(eventLog.since(0).length, 20000);
+  const run = reviewedRun("disk", { nodes: { ABCDEF01: { cpSeq: 1, boot: "600", seq: 1 } }, evidenceSeqs: [2] });
+  await runLog.save(run);
+  await runLog.save(reviewedRun("deleted"));
+  const edge = n => ({ master_boot_id: String(n), tick: "32", n, seg: 1, utc: 1, received_at: n });
+  await ppsLog.saveEdge(edge(1));
+  await deviceLog.addEntry({ kind: "console", code: "before", at: 1 });
+  await eventLog.ingestQuarantine({ raw: "old", reason: "bad", hseq: 20501, masterBootId: "500" });
+  eventLog.reportWriteFailure(new Error("quota"));
+  await runLog.remove("deleted");
+  await runLog.save({ ...run, note: "edited" });
+  await ppsLog.saveEdge(edge(2));
+  await deviceLog.addEntry({ kind: "console", code: "after", at: 2 });
+  await eventLog.ingestQuarantine({ raw: "new", reason: "bad", hseq: 20502, masterBootId: "500" });
+  const data = await backup.unpack(await history.recoveryJson());
+  assert.equal(eventLog.getDb(), null);
+  assert.equal(data.events.length, 20502);
+  assert.equal(data.runs.length, 1);
+  assert.equal(data.runs[0].note, "edited");
+  assert.deepEqual(data.pps, [edge(1), edge(2)]);
+  assert.deepEqual(data.quarantine.map(r => r.raw), ["old", "new"]);
+  assert.deepEqual(data.log.filter(r => [1, 2].includes(r.at)).map(r => r.at).sort(), [1, 2]);
+  await boot();
+  await backup.merge(data);
+  const saved = runLog.get("disk");
+  assert.equal(saved.nodes.ABCDEF01.cpSeq, 1);
+  assert.equal(saved.durable, true);
+  assert.deepEqual(saved.evidenceSeqs, [2]);
+  assert.deepEqual((await backup.snapshot()).events[0], events[0]);
+});
+
+it("marks unreadable storage as a partial backup and refuses to restore it", async () => {
+  const { history } = await boot();
+  await runLog.save(reviewedRun("visible"));
+  eventLog.reportWriteFailure(new Error("write"));
+  const open = vi.spyOn(indexedDB, "open").mockImplementation(() => { throw new Error("read"); });
+  try {
+    const text = await history.recoveryJson();
+    const file = JSON.parse(text);
+    assert.equal(file.partial, true);
+    assert.equal(file.recovery.runs[0].runId, "visible");
+    await assert.rejects(backup.unpack(text), /partial/i);
+    delete file.partial;
+    await assert.rejects(backup.unpack(JSON.stringify(file)), /integrity/);
+  } finally { open.mockRestore(); }
+});
+
+it("rejects dangling and mismatched evidence before export or merge", async () => {
+  await boot();
+  const cp = { ...reviewedEvent(1), kind: "checkpoint" };
+  for (const fields of [{ nodes: { ABCDEF01: { cpSeq: 2 } } }, { nodes: { ABCDEF01: { cpSeq: 0 } } },
+    { nodes: { ABCDEF01: { cpSeq: 1, boot: "700" } } }, { evidenceSeqs: [2] }]) {
+    const data = { runs: [reviewedRun("broken", fields)], events: [cp], log: [], pps: [], quarantine: [] };
+    await assert.rejects(backup.pack([], data), /evidence|checkpoint/i);
+    await assert.rejects(backup.merge(data), /evidence|checkpoint/i);
+  }
+  assert.equal((await backup.snapshot()).events.length, 0);
+});
 
 it("keeps a checkpoint restored between prune pages", async () => {
   await boot();

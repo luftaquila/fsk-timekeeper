@@ -693,6 +693,7 @@ export const useDeviceStore = defineStore("device", () => {
   function discardRecords() {
     resetSession();
     deviceLog.resetMemory();
+    ppsLog.resetMemory();
     logEntries.value = [];
     radioHistory.clear();
     radioReports.clear();

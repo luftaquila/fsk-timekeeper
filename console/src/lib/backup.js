@@ -2,7 +2,8 @@
 import * as eventLog from "./eventLog";
 import * as runLog from "./runLog";
 import * as deviceLog from "./deviceLog";
-import { transaction, request, done } from "./idb";
+import * as ppsLog from "./ppsLog";
+import { transaction, request, done, openExisting } from "./idb";
 import { enqueue } from "./storageQueue";
 import { rowKey, parseEventLine } from "./protocol";
 import { resultNs, lapsNs, resultTicks, frozenDurationNs } from "./results";
@@ -54,20 +55,44 @@ async function readStore(store) {
   }
 }
 
+async function readDatabase(db) {
+  const tx = transaction(db, Object.values(stores));
+  const [arrays] = await Promise.all([
+    Promise.all(Object.values(stores).map(store => readStore(tx.objectStore(store)))),
+    done(tx),
+  ]);
+  const data = Object.fromEntries(Object.keys(stores).map((key, i) => [key, arrays[i]]));
+  data.runs = data.runs.filter(r => !r.deleted);
+  return data;
+}
+
+function combine(stored, memory, key) {
+  const rows = new Map();
+  for (const row of stored) rows.set(key(row), row);
+  for (const row of memory) rows.set(key(row), row);
+  return [...rows.values()];
+}
+
 export function snapshot(memoryPps = []) {
   return enqueue(async () => {
     const db = eventLog.getDb();
-    if (!db) return runLog.clone({ runs: runLog.all(), events: eventLog.since(0),
-      pps: memoryPps, quarantine: await eventLog.listQuarantine(), log: await deviceLog.listEntries() });
-    const tx = transaction(db, Object.values(stores));
-    const finished = done(tx);
-    const [arrays] = await Promise.all([
-      Promise.all(Object.values(stores).map(store => readStore(tx.objectStore(store)))),
-      finished,
-    ]);
-    const data = Object.fromEntries(Object.keys(stores).map((key, i) => [key, arrays[i]]));
-    data.runs = data.runs.filter(r => !r.deleted);
-    return data;
+    let reader, disk;
+    try {
+      reader = db || await openExisting(eventLog.DB_NAME, eventLog.DB_VERSION);
+      disk = await readDatabase(reader);
+      if (db && db === eventLog.getDb()) return disk;
+    } catch {
+      disk = { runs: [], events: [], pps: [], quarantine: [], log: [], partial: true };
+    } finally {
+      if (reader && reader !== db) reader.close();
+    }
+    // A failed write leaves the older evidence on disk and newer rows in memory.
+    disk.runs = combine(disk.runs, runLog.all(), r => r.runId).filter(r => !runLog.isDeleted(r.runId));
+    disk.events = combine(disk.events, eventLog.since(0), r => r.seq);
+    disk.pps = combine(disk.pps, [...ppsLog.memoryEdges(), ...memoryPps], r => r.master_boot_id + ":" + r.tick);
+    disk.quarantine = combine(eventLog.memoryQuarantine(), disk.quarantine, r => r.line);
+    disk.log = deviceLog.withMemory(disk.log);
+    return disk;
   });
 }
 
@@ -137,11 +162,13 @@ async function pages(History, data, write) {
     }
     if (write) write("]");
   }
-  return checksum(manifest);
+  return checksum(data.partial ? { partial: true, manifest } : manifest);
 }
 
 export async function packBlob(History, recovery) {
   const header = { format: "fsk-timekeeper", version: VERSION, exportedAt: new Date().toISOString() };
+  if (recovery.partial) header.partial = true;
+  else checkReferences(recovery);
   const parts = [];
   let bytes = 0;
   const encoder = new TextEncoder();
@@ -192,11 +219,28 @@ function validateRun(r) {
   try { resultNs(r); lapsNs(r); } catch { fail("Invalid timing data."); }
 }
 
-function validateEvidenceRefs(row) {
+function validateEvidenceRefs(row, events) {
   if (row.evidenceSeqs == null) return;
   const refs = row.evidenceSeqs;
-  if (!Array.isArray(refs) || refs.length > MAX_ROWS || refs.some(n => !uint(n) || n === 0) ||
+  if (!Array.isArray(refs) || refs.length > MAX_ROWS || refs.some(n => !uint(n) || n === 0 || !events.has(n)) ||
       new Set(refs).size !== refs.length) fail("Invalid evidence references.");
+}
+
+function checkReferences(data) {
+  if (data.partial) fail("A partial backup cannot be restored.");
+  const events = new Map();
+  for (const e of data.events) events.set(e.seq, e);
+  if (events.size !== data.events.length) fail("Duplicate evidence sequence.");
+  for (const r of data.runs) {
+    validateEvidenceRefs(r, events);
+    for (const [node, ref] of Object.entries(r.nodes)) {
+      const cp = events.get(ref?.cpSeq);
+      if (!uint(ref?.cpSeq) || !ref.cpSeq || cp?.kind !== "checkpoint" || cp.node_id !== node ||
+          cp.master_boot_id !== r.masterBootId || (ref.boot != null && cp.sensor_boot_id !== ref.boot) ||
+          (ref.seq != null && cp.capture_seq !== ref.seq)) fail("Missing or mismatched Start checkpoint.");
+    }
+  }
+  for (const row of data.log) validateEvidenceRefs(row, events);
 }
 
 // Import closes unfinished snapshots: frozen with same-session PPS, else nominal timing.
@@ -216,6 +260,7 @@ export async function unpack(text) {
   }
   let file;
   try { file = JSON.parse(text); } catch { fail("Invalid JSON file."); }
+  if (file?.partial === true) fail("A partial backup cannot be restored.");
   if (file?.format !== "fsk-timekeeper" || file.version !== VERSION || typeof file.exportedAt !== "string" || !object(file.recovery) ||
       !Array.isArray(file.History) || Object.keys(file.recovery).length !== Object.keys(stores).length ||
       Object.keys(file).some(k => !["format", "version", "exportedAt", "History", "recovery", "sha256"].includes(k))) {
@@ -233,17 +278,14 @@ export async function unpack(text) {
   const ids = new Set();
   for (const r of data.runs) {
     validateRun(r);
-    validateEvidenceRefs(r);
     if (ids.has(r.runId)) fail("Duplicate run ID in file.");
     ids.add(r.runId);
   }
-  const seqs = new Set();
   for (const e of data.events) {
-    if (!object(e) || !uint(e.seq) || e.seq === 0 || seqs.has(e.seq) ||
+    if (!object(e) || !uint(e.seq) || e.seq === 0 ||
         !["capture", "checkpoint", "loss", "quarantine"].includes(e.kind) ||
         !(e.kind === "quarantine" ? optionalTick(e.master_boot_id) : tick(e.master_boot_id)) || typeof e.node_id !== "string") fail("Invalid evidence row.");
     if (e.kind !== "quarantine" && (!tick(e.sensor_boot_id) || !tick(e.master_tick) || !uint(e.capture_seq))) fail("Invalid evidence timestamp.");
-    seqs.add(e.seq);
   }
   for (const e of data.pps) {
     if (!object(e) || !tick(e.master_boot_id) || !tick(e.tick) || !uint(e.n) || !uint(e.seg) || e.seg < 1 || !uint(e.received_at)) fail("Invalid PPS edge.");
@@ -251,8 +293,8 @@ export async function unpack(text) {
   for (const r of data.quarantine) if (!object(r) || typeof r.line !== "string" || typeof r.raw !== "string") fail("Invalid quarantine row.");
   for (const r of data.log) {
     if (!object(r) || !uint(r.at) || typeof r.kind !== "string") fail("Invalid device log row.");
-    validateEvidenceRefs(r);
   }
+  checkReferences(data);
   return data;
 }
 
@@ -261,6 +303,7 @@ const evidenceKey = r => r.kind === "quarantine" ? `q:${r.master_boot_id}:${r.hs
 // Checked while merging in one transaction: any conflict rolls every store back.
 export function merge(data) {
   return enqueue(async () => {
+    checkReferences(data);
     const db = eventLog.getDb();
     if (!db) fail("Browser storage is unavailable. Import was not applied.");
     const tx = transaction(db, Object.values(stores), "readwrite");
@@ -308,7 +351,7 @@ export function merge(data) {
       // Seq ranges are source-local: keep membership and order, even of an earlier import's list.
       const evidence = (row, from = row.cursor ?? 0) => {
         const source = row.evidenceSeqs ?? sourceSeqs.filter(seq => seq > from && (row.throughSeq == null || seq <= row.throughSeq));
-        const evidenceSeqs = [...new Set(source.filter(seq => remap.has(seq)).map(seq => remap.get(seq)))];
+        const evidenceSeqs = [...new Set(source.map(seq => remap.get(seq)))];
         const low = evidenceSeqs.reduce((n, seq) => Math.min(n, seq), Infinity);
         const high = evidenceSeqs.reduce((n, seq) => Math.max(n, seq), 0);
         return { evidenceSeqs, from: low === Infinity ? 0 : low - 1, throughSeq: high };
@@ -351,7 +394,7 @@ export function merge(data) {
         const refs = evidence(r);
         const row = { ...r, durable: true, armed: false, closed: true, imported: true, cursor: refs.from,
           throughSeq: refs.throughSeq, evidenceSeqs: refs.evidenceSeqs,
-          nodes: Object.fromEntries(Object.entries(r.nodes).map(([node, v]) => [node, { ...v, cpSeq: v.cpSeq == null ? v.cpSeq : remap.get(v.cpSeq) ?? 0 }])) };
+          nodes: Object.fromEntries(Object.entries(r.nodes).map(([node, v]) => [node, { ...v, cpSeq: remap.get(v.cpSeq) }])) };
         await request(tx.objectStore(stores.runs).put(row)); addedRuns.push(row);
         if (isRecord(row)) added++;
       }

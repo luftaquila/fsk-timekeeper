@@ -266,9 +266,12 @@ export function ingestQuarantine({ raw, reason, node, hseq, masterBootId }, rece
   });
 }
 
+export function memoryQuarantine() {
+  return rows.filter((row) => row.kind === "quarantine").map((row) => ({ line: lineKey(row.master_boot_id, row.hseq), masterBootId: row.master_boot_id, hseq: row.hseq, raw: row.raw, reason: row.reason, node_id: row.node_id === "*" ? null : row.node_id, at: row.received_at }));
+}
+
 export async function listQuarantine() {
-  if (!db) return rows.filter((row) => row.kind === "quarantine").map((row) => ({ line: lineKey(row.master_boot_id, row.hseq), masterBootId: row.master_boot_id, hseq: row.hseq, raw: row.raw, reason: row.reason, node_id: row.node_id === "*" ? null : row.node_id, at: row.received_at }));
-  return getAll(db, STORE_QUARANTINE);
+  return db ? getAll(db, STORE_QUARANTINE) : memoryQuarantine();
 }
 
 let protectSeq = Infinity;
