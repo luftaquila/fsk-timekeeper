@@ -4,6 +4,7 @@
 import { openDb, transaction, request, done, addAll, getAll, count } from "./idb";
 import { rowKey, lineKey } from "./protocol";
 import * as runLog from "./runLog";
+import { enqueue } from "./storageQueue";
 
 export const DB_NAME = "fsk-timekeeper";
 export const DB_VERSION = 4;
@@ -309,8 +310,12 @@ function protectedRows() {
   };
 }
 
-// Separate transactions let new E lines commit between pages.
-export async function pruneStore(now = Date.now(), minimumRows = RETENTION) {
+// A restore can add references to rows on any later page.
+export function pruneStore(now = Date.now(), minimumRows = RETENTION) {
+  return enqueue(() => pruneEvents(now, minimumRows));
+}
+
+async function pruneEvents(now, minimumRows) {
   const storage = db;
   if (!storage) return 0;
   let surplus = await count(storage, STORE_EVENTS) - minimumRows;

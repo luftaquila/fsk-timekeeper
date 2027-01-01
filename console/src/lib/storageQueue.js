@@ -1,4 +1,4 @@
-// Run saves, deletion, Clear and backup snapshot/import share one order.
+// Run saves, deletion, pruning, Clear and backup snapshot/import share one order.
 let tail = Promise.resolve();
 export function enqueue(task) {
   const result = tail.then(task);

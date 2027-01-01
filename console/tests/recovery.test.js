@@ -33,7 +33,7 @@ const { useTimingStore } = await import("../src/stores/timing.js");
 const { useHistoryStore } = await import("../src/stores/history.js");
 const runLog = await import("../src/lib/runLog.js");
 const backup = await import("../src/lib/backup.js");
-const { getAll, put } = await import("../src/lib/idb.js");
+const { addAll, getAll, put } = await import("../src/lib/idb.js");
 const { RADIO_PROTO_VERSION, USB_PROTO_VERSION, parseEventLine } = await import("../src/lib/protocol.js");
 const { crc32Hex } = await import("../src/lib/crc32.js");
 const { RUN_SCHEMA, isRecord } = await import("../src/lib/engine.js");
@@ -512,6 +512,31 @@ it("retains data and releases the deletion lock when clearing fails", async () =
   assert.ok((await getAll(eventLog.getDb(), runLog.STORE_RUNS)).some((r) => r.runId === id));
 });
 
+
+it("keeps a checkpoint restored between prune pages", async () => {
+  await boot();
+  const db = eventLog.getDb(), store = eventLog.STORE_EVENTS;
+  const cp = { ...reviewedEvent(2049), kind: "checkpoint" };
+  const rows = Array.from({ length: 2048 }, (_, i) => ({ ...reviewedEvent(i + 1), received_at: Date.now() }));
+  await addAll(db, store, [...rows, cp, reviewedEvent(2050)]);
+  const run = reviewedRun("restored", { cursor: cp.seq, throughSeq: cp.seq, nodes: { ABCDEF01: { cpSeq: cp.seq } } });
+  const data = { runs: [run], events: [cp], pps: [], quarantine: [], log: [] };
+  let restored;
+  const get = IDBObjectStore.prototype.getAll;
+  const spy = vi.spyOn(IDBObjectStore.prototype, "getAll").mockImplementationOnce(function (...args) {
+    const page = get.apply(this, args);
+    restored = backup.merge(data);
+    return page;
+  });
+  try {
+    await eventLog.pruneStore(Date.now(), 1);
+    assert.equal((await restored).added, 1);
+    const { cpSeq } = runLog.get(run.runId).nodes.ABCDEF01;
+    assert.deepEqual(await getAll(db, store, IDBKeyRange.only(cpSeq)), [{ ...cp, seq: cpSeq }]);
+    await eventLog.pruneStore(Date.now(), 0);
+    assert.equal((await getAll(db, store, IDBKeyRange.only(cpSeq))).length, 1);
+  } finally { spy.mockRestore(); }
+});
 
 it("protects recent, open, local and remapped evidence and all START checkpoints at pruning", async () => {
   await boot();
