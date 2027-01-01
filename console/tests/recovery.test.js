@@ -510,3 +510,17 @@ it("retains data and releases the deletion lock when clearing fails", async () =
   assert.equal(timing.run.runId, id);
   assert.ok((await getAll(eventLog.getDb(), runLog.STORE_RUNS)).some((r) => r.runId === id));
 });
+
+it("protects recent, open, local and remapped evidence and all START checkpoints at pruning", async () => {
+  await boot();
+  const now = Date.now();
+  for (let n = 1; n <= 11; ++n) {
+    await put(eventLog.getDb(), eventLog.STORE_EVENTS, { ...reviewedEvent(n), received_at: n === 3 ? now : 1 });
+  }
+  await runLog.save(reviewedRun("original", { cursor: 4, throughSeq: 6, nodes: { A: { cpSeq: 4 } } }));
+  await runLog.save(reviewedRun("import", { cursor: 0, throughSeq: 8, evidenceSeqs: [1, 8], nodes: { A: { cpSeq: 2 } } }));
+  eventLog.protect(9);
+  assert.equal(await eventLog.pruneStore(now, 1), 2);
+  const kept = await getAll(eventLog.getDb(), eventLog.STORE_EVENTS);
+  assert.deepEqual(kept.map(r => r.seq), [1, 2, 3, 4, 5, 6, 8, 10, 11]);
+});
